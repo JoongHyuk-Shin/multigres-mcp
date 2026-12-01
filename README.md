@@ -1,5 +1,6 @@
 # multigres-mcp
 
+[![test](https://github.com/JoongHyuk-Shin/multigres-mcp/actions/workflows/test.yml/badge.svg?branch=main&event=push)](https://github.com/JoongHyuk-Shin/multigres-mcp/actions/workflows/test.yml) [![release](https://img.shields.io/github/v/release/JoongHyuk-Shin/multigres-mcp)](https://github.com/JoongHyuk-Shin/multigres-mcp/releases/latest)
 [![JoongHyuk-Shin/multigres-mcp MCP server](https://glama.ai/mcp/servers/JoongHyuk-Shin/multigres-mcp/badges/score.svg)](https://glama.ai/mcp/servers/JoongHyuk-Shin/multigres-mcp)
 
 An MCP server for [Multigres](https://github.com/multigres/multigres) clusters. It gives an MCP client two groups of tools:
