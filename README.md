@@ -5,8 +5,8 @@
 
 An MCP server for [Multigres](https://github.com/multigres/multigres) clusters. It gives an MCP client two groups of tools:
 
-- Postgres diagnostics through the Multigres gateway: schemas and objects, read-only SQL, query plans with hypothetical indexes, top queries, index advice and a health check. Every tool of [postgres-mcp](https://github.com/crystaldba/postgres-mcp) has a counterpart here, so there is no need to run postgres-mcp as well.
-- Cluster tools through multiadmin: cluster status, backups, node logs, and in the unrestricted mode switching the primary and starting or expiring backups.
+- Postgres diagnostics through the Multigres gateway: schemas and objects, read-only SQL, query plans with hypothetical indexes, top queries, index advice and a health check, and in the unrestricted mode SQL that changes data or schema. Every tool of [postgres-mcp](https://github.com/crystaldba/postgres-mcp) has a counterpart here, so there is no need to run postgres-mcp as well.
+- Cluster tools through multiadmin: cluster status, backups, node logs, and in the unrestricted mode switching the primary, starting or expiring backups, and turning automatic Postgres restarts on a node on or off.
 
 The server is read-only by default. Write tools are registered only in the unrestricted mode.
 
