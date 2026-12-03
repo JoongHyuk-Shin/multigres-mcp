@@ -75,6 +75,11 @@ FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 WHERE p.proname = ANY($1) AND n.nspname <> 'pg_catalog'
 ORDER BY 1, 2`
+	fieldCallQuery Query = `SELECT DISTINCT p.proname, n.nspname
+FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+WHERE p.proname = ANY($1) AND p.pronargs >= 1 AND p.pronargs - p.pronargdefaults <= 1
+ORDER BY 1, 2`
 )
 
 var (
@@ -190,11 +195,14 @@ func (t *Tx) HypotheticalIndexSize(ctx context.Context, oid uint32) (int64, erro
 var ErrNotSent = errors.New("the statement was not sent")
 
 func (t *Tx) CheckShadowing(ctx context.Context, checked *sqlguard.Checked) error {
+	if err := t.checkFieldCalls(ctx, checked.FieldNames()); err != nil {
+		return err
+	}
 	names := checked.UnqualifiedFunctions()
 	if len(names) == 0 {
 		return nil
 	}
-	shadows, err := t.shadowingFunctions(ctx, names)
+	shadows, err := t.functionsNamed(ctx, shadowQuery, names)
 	if err != nil {
 		return fmt.Errorf("%w: could not check for functions with the same name outside pg_catalog: %w", ErrNotSent, err)
 	}
@@ -216,17 +224,42 @@ func (t *Tx) CheckShadowing(ctx context.Context, checked *sqlguard.Checked) erro
 	return shadowedError(found, prefixed, avoided)
 }
 
-type shadowingFunction struct {
+func (t *Tx) checkFieldCalls(ctx context.Context, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	functions, err := t.functionsNamed(ctx, fieldCallQuery, names)
+	if err != nil {
+		return fmt.Errorf("%w: could not check whether the names after a dot are function names: %w", ErrNotSent, err)
+	}
+	refused := refusedFieldCalls(functions)
+	if len(refused) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: PostgreSQL reads x.name and (expression).name as a call of the function name when there is no column or field of that name, and these functions are not allowed in read-only SQL (%s); to read a column with one of these names, write the column name without the table name in front", ErrNotSent, strings.Join(refused, ", "))
+}
+
+func refusedFieldCalls(functions []catalogFunction) []string {
+	var refused []string
+	for _, function := range functions {
+		if !sqlguard.AllowsFieldCall(function.Schema, function.Name) {
+			refused = append(refused, function.Schema+"."+function.Name)
+		}
+	}
+	return refused
+}
+
+type catalogFunction struct {
 	Name   string
 	Schema string
 }
 
-func (t *Tx) shadowingFunctions(ctx context.Context, names []string) ([]shadowingFunction, error) {
-	rows, err := t.conn.Query(ctx, string(shadowQuery), names)
+func (t *Tx) functionsNamed(ctx context.Context, query Query, names []string) ([]catalogFunction, error) {
+	rows, err := t.conn.Query(ctx, string(query), names)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[shadowingFunction])
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[catalogFunction])
 }
 
 func shadowedError(found, prefixed, avoided []string) error {

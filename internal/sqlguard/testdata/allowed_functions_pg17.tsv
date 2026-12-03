@@ -474,6 +474,9 @@ mod	integer, integer	"int4mod"	i
 mod	numeric, numeric	"numeric_mod"	i
 mod	smallint, smallint	"int2mod"	i
 mode	ORDER BY anyelement	"aggregate_dummy"	i
+name	character	"bpchar_name"	i
+name	character varying	"text_name"	i
+name	text	"text_name"	i
 netmask	inet	"network_netmask"	i
 network	inet	"network_network"	i
 normalize	text, text	"unicode_normalize_func"	i
@@ -495,6 +498,7 @@ octet_length	bit	"bitoctetlength"	i
 octet_length	bytea	"byteaoctetlen"	i
 octet_length	character	"bpcharoctetlen"	i
 octet_length	text	"textoctetlen"	i
+oid	bigint	"i8tooid"	i
 overlaps	timestamp without time zone, interval, timestamp without time zone, interval	""	i
 overlaps	timestamp without time zone, interval, timestamp without time zone, timestamp without time zone	""	i
 overlaps	timestamp without time zone, timestamp without time zone, timestamp without time zone, interval	""	i

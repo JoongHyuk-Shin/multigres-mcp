@@ -42,6 +42,7 @@ func TestCheckReadAccepts(t *testing.T) {
 		"SELECT * FROM t TABLESAMPLE SYSTEM (10)",
 		"SELECT * FROM t TABLESAMPLE bernoulli (10)",
 		"SELECT * FROM t TABLESAMPLE pg_catalog.system (10)",
+		"SELECT oid(5::bigint), name('x'::text)",
 	}
 	for _, sql := range accepted {
 		if _, err := CheckRead(sql); err != nil {
@@ -150,6 +151,28 @@ func TestCheckedReportsNamesTheRewriteLeavesUnqualified(t *testing.T) {
 		}
 		if got := strings.Join(checked.UnqualifiedFunctions(), ","); got != want {
 			t.Errorf("%q: unqualified functions %q, want %q", sql, got, want)
+		}
+	}
+}
+
+func TestCheckedReportsFieldAndColumnNamesPostgresMayCall(t *testing.T) {
+	cases := map[string]string{
+		"SELECT (0).pg_terminate_backend":                               "pg_terminate_backend",
+		"SELECT f.pg_terminate_backend FROM generate_series(0, 0) AS f": "pg_terminate_backend",
+		"SELECT (ARRAY[0])[1].pg_terminate_backend":                     "pg_terminate_backend",
+		"SELECT ((0).abs).pg_terminate_backend":                         "abs,pg_terminate_backend",
+		"SELECT (c).relnamespace.pg_terminate_backend FROM pg_class c":  "pg_terminate_backend,relnamespace",
+		"SELECT c.oid, (c).relname FROM pg_class c":                     "oid,relname",
+		"SELECT postgres.pg_catalog.pg_class.relname FROM pg_class":     "relname",
+		"SELECT relname, c.* FROM pg_class c":                           "",
+	}
+	for sql, want := range cases {
+		checked, err := CheckRead(sql)
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		if got := strings.Join(checked.FieldNames(), ","); got != want {
+			t.Errorf("%q: field names %q, want %q", sql, got, want)
 		}
 	}
 }
@@ -291,6 +314,8 @@ func TestCheckWrite(t *testing.T) {
 		"SELECT pg_create_physical_replication_slot('s', false, false)",
 		"SELECT pg_catalog.pg_create_logical_replication_slot('s', 'pgoutput', temporary => false)",
 		"INSERT INTO t SELECT a FROM t TABLESAMPLE system_rows (10)",
+		"UPDATE t SET a = s.a FROM s WHERE t.b = (s.c).d",
+		"UPDATE t SET a = s.setseed_at FROM s",
 	}
 	for _, sql := range accepted {
 		checked, err := CheckWrite(sql)
@@ -347,6 +372,9 @@ func TestCheckWrite(t *testing.T) {
 		"SELECT pg_create_logical_replication_slot('s', 'pgoutput', temporary => 1 = 1)",
 		"SELECT pg_create_physical_replication_slot('s', false, $1)",
 		"SELECT postgres.pg_catalog.set_config('work_mem', '64MB', false)",
+		"SELECT (0.5).setseed",
+		"INSERT INTO t SELECT f.setseed FROM generate_series(0, 0) AS f",
+		"SELECT ('CREATE INDEX ON t (a)'::text).hypopg_create_index",
 	}
 	for _, sql := range rejected {
 		if _, err := CheckWrite(sql); err == nil {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -111,6 +112,77 @@ func TestGenericPlanSenderChecksTheNamesInItsOwnText(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "public.btrim") {
 		t.Fatalf("the generic plan was sent without checking the names in the text it sends: %v", err)
 	}
+}
+
+func TestNamesAfterADotAreCheckedAsFunctionNames(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	t.Cleanup(func() { setup.Close(context.Background()) })
+	testenv.Exec(t, setup, "CREATE FUNCTION public.abs(pg_class) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$")
+	t.Cleanup(func() { testenv.Exec(t, setup, "DROP FUNCTION public.abs(pg_class)") })
+	testenv.Exec(t, setup, "CREATE FUNCTION public.mcp_dot_none() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$")
+	t.Cleanup(func() { testenv.Exec(t, setup, "DROP FUNCTION public.mcp_dot_none()") })
+	testenv.Exec(t, setup, "CREATE FUNCTION public.mcp_dot_pair(int, int) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$")
+	t.Cleanup(func() { testenv.Exec(t, setup, "DROP FUNCTION public.mcp_dot_pair(int, int)") })
+	d := gatewayDB(t)
+	refused := map[string]string{
+		"SELECT (0).pg_terminate_backend":                               "pg_catalog.pg_terminate_backend",
+		"SELECT f.pg_terminate_backend FROM generate_series(0, 0) AS f": "pg_catalog.pg_terminate_backend",
+		"SELECT c.abs FROM pg_class c WHERE c.relname = 'pg_class'":     "public.abs",
+	}
+	for sql, function := range refused {
+		err := checkThenRead(t, d, sql)
+		if !errors.Is(err, ErrNotSent) || !strings.Contains(err.Error(), function) || !strings.Contains(err.Error(), "without the table name in front") {
+			t.Errorf("%q: got %v, want it not sent, naming %s and how to read a column of that name", sql, err, function)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT c.oid, c.relname, (c).relnamespace, n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'pg_class'",
+		`SELECT t."PG_TERMINATE_BACKEND" FROM (SELECT 1 AS "PG_TERMINATE_BACKEND") AS t`,
+		"SELECT t.mcp_dot_none, t.mcp_dot_pair FROM (SELECT 1 AS mcp_dot_none, 2 AS mcp_dot_pair) AS t",
+	} {
+		if err := checkThenRead(t, d, sql); err != nil {
+			t.Errorf("%q: %v", sql, err)
+		}
+	}
+}
+
+func TestAFailedLookupOfNamesAfterADotSendsNothing(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	t.Cleanup(func() { setup.Close(context.Background()) })
+	role := fmt.Sprintf("mcp_noproc_dot_%d", time.Now().UnixNano())
+	testenv.Exec(t, setup, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'Pw-dot-1'", role))
+	t.Cleanup(func() { testenv.Exec(t, setup, "DROP ROLE "+role) })
+	testenv.Exec(t, setup, "REVOKE SELECT ON pg_catalog.pg_proc FROM PUBLIC")
+	t.Cleanup(func() { testenv.Exec(t, setup, "GRANT SELECT ON pg_catalog.pg_proc TO PUBLIC") })
+	u, err := url.Parse(testenv.GatewayURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(role, "Pw-dot-1")
+	d, err := Open(Options{URL: u.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	err = checkThenRead(t, d, "SELECT c.relname FROM pg_class c")
+	if !errors.Is(err, ErrNotSent) || !strings.Contains(err.Error(), "could not check whether the names after a dot are function names") {
+		t.Errorf("got %v, want it not sent because the lookup failed", err)
+	}
+}
+
+func checkThenRead(t *testing.T, d *DB, sql string) error {
+	t.Helper()
+	checked, err := sqlguard.CheckRead(sql)
+	if err != nil {
+		t.Fatalf("%q: %v", sql, err)
+	}
+	_, err = d.Read(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
+		if err := tx.CheckShadowing(ctx, checked); err != nil {
+			return err
+		}
+		return drain(ctx, tx, Query(sql))
+	})
+	return err
 }
 
 func TestExtendedProtocolRefusesTwoStatements(t *testing.T) {

@@ -32,6 +32,7 @@ type Checked struct {
 	text         string
 	tree         ast.Stmt
 	unqualified  []string
+	fields       []string
 	placeholders int
 }
 
@@ -54,11 +55,11 @@ func CheckRead(sql string) (*Checked, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Checked{text: sql, tree: tree, unqualified: sortedKeys(walk.unqualified), placeholders: walk.maxParam}, nil
+	return &Checked{text: sql, tree: tree, unqualified: sortedKeys(walk.unqualified), fields: sortedKeys(walk.fields), placeholders: walk.maxParam}, nil
 }
 
 func checkBothForms(tree ast.Stmt) (*readWalk, error) {
-	walk := &readWalk{unqualified: map[string]bool{}}
+	walk := &readWalk{unqualified: map[string]bool{}, fields: map[string]bool{}}
 	if err := walk.check(tree); err != nil {
 		return nil, err
 	}
@@ -75,6 +76,12 @@ func checkBothForms(tree ast.Stmt) (*readWalk, error) {
 func (c *Checked) Text() string { return c.text }
 
 func (c *Checked) UnqualifiedFunctions() []string { return c.unqualified }
+
+func (c *Checked) FieldNames() []string { return c.fields }
+
+func AllowsFieldCall(schema, name string) bool {
+	return schema == "pg_catalog" && allowedFunctions[name]
+}
 
 func (c *Checked) Placeholders() int { return c.placeholders }
 
@@ -182,6 +189,7 @@ func checkExplainOptions(options *ast.NodeList) error {
 
 type readWalk struct {
 	unqualified map[string]bool
+	fields      map[string]bool
 	maxParam    int
 	err         error
 }
@@ -209,10 +217,37 @@ func (w *readWalk) visit(cursor *ast.Cursor) bool {
 		w.err = w.checkFunction(node)
 	case *ast.RangeTableSample:
 		w.err = checkSampleMethod(node)
+	case *ast.ColumnRef, *ast.A_Indirection:
+		for _, name := range fieldNames(node) {
+			w.fields[name] = true
+		}
 	case *ast.ParamRef:
 		w.maxParam = max(w.maxParam, node.Number)
 	}
 	return w.err == nil
+}
+
+func fieldNames(node ast.Node) []string {
+	var names []string
+	switch node := node.(type) {
+	case *ast.ColumnRef:
+		if node.Fields == nil || len(node.Fields.Items) < 2 {
+			return nil
+		}
+		if last, ok := node.Fields.Items[len(node.Fields.Items)-1].(*ast.String); ok {
+			names = append(names, last.SVal)
+		}
+	case *ast.A_Indirection:
+		if node.Indirection == nil {
+			return nil
+		}
+		for _, item := range node.Indirection.Items {
+			if field, ok := item.(*ast.String); ok {
+				names = append(names, field.SVal)
+			}
+		}
+	}
+	return names
 }
 
 func (w *readWalk) checkFunction(call *ast.FuncCall) error {
@@ -357,8 +392,24 @@ func (w *writeWalk) visit(cursor *ast.Cursor) bool {
 		w.err = rejectTemp(node.Rel)
 	case *ast.FuncCall:
 		w.err = checkWriteFunction(node)
+	case *ast.ColumnRef, *ast.A_Indirection:
+		for _, name := range fieldNames(node) {
+			if w.err = checkWriteField(name); w.err != nil {
+				break
+			}
+		}
 	}
 	return w.err == nil
+}
+
+func checkWriteField(name string) error {
+	switch {
+	case strings.HasPrefix(strings.ToLower(name), "hypopg"):
+		return fmt.Errorf("%s is not allowed after a dot in write SQL: PostgreSQL reads x.%s and (expression).%s as a call of the hypopg function when there is no column or field of that name", name, name, name)
+	case name == "setseed":
+		return errors.New("setseed is not allowed after a dot in write SQL: PostgreSQL reads x.setseed and (expression).setseed as a call of setseed when there is no column or field of that name, and the seed stays on the pooled connection")
+	}
+	return nil
 }
 
 func checkWriteFunction(call *ast.FuncCall) error {
