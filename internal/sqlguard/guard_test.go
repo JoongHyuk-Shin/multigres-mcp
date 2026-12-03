@@ -39,6 +39,9 @@ func TestCheckReadAccepts(t *testing.T) {
 		"SELECT (DATE '2026-01-01', DATE '2026-02-01') OVERLAPS (DATE '2026-01-15', DATE '2026-03-01')",
 		"SELECT COLLATION FOR ('a')",
 		"SELECT 'a' IS NORMALIZED",
+		"SELECT * FROM t TABLESAMPLE SYSTEM (10)",
+		"SELECT * FROM t TABLESAMPLE bernoulli (10)",
+		"SELECT * FROM t TABLESAMPLE pg_catalog.system (10)",
 	}
 	for _, sql := range accepted {
 		if _, err := CheckRead(sql); err != nil {
@@ -108,6 +111,10 @@ func TestCheckReadRejects(t *testing.T) {
 		"SELECT * FROM JSON_TABLE('{}'::jsonb, '$' COLUMNS (a text PATH '$.a' DEFAULT pg_terminate_backend(1)::text ON EMPTY))",
 		"SELECT * FROM XMLTABLE('/a' PASSING '<a/>' COLUMNS a text PATH 'a' DEFAULT pg_terminate_backend(1))",
 		"SELECT * FROM t TABLESAMPLE SYSTEM (1) REPEATABLE (pg_terminate_backend(1)::int)",
+		"SELECT * FROM t TABLESAMPLE system_rows (10)",
+		"SELECT * FROM t TABLESAMPLE public.system (10)",
+		"SELECT * FROM t TABLESAMPLE postgres.pg_catalog.system (10)",
+		`SELECT * FROM t TABLESAMPLE "SYSTEM" (10)`,
 		"SELECT count(*) FILTER (WHERE pg_terminate_backend(1)) FROM t",
 		"SELECT 1 UNION SELECT pg_terminate_backend(1)",
 		"SELECT * FROM t GROUP BY a HAVING pg_terminate_backend(1)",
@@ -134,6 +141,7 @@ func TestCheckedReportsNamesTheRewriteLeavesUnqualified(t *testing.T) {
 		`SELECT "extract"('year', a) FROM t`:                                                                          "extract",
 		"SELECT overlay(a, 'x', 1), SUBSTRING(b, 1, 2) FROM t":                                                        "overlay,substring",
 		"SELECT g, generate_subscripts(ARRAY[1, 2], 1) FROM generate_series(1, 3) AS g":                               "generate_series,generate_subscripts",
+		"SELECT * FROM t TABLESAMPLE system (10)":                                                                     "",
 	}
 	for sql, want := range cases {
 		checked, err := CheckRead(sql)
@@ -282,6 +290,7 @@ func TestCheckWrite(t *testing.T) {
 		"SELECT pg_create_logical_replication_slot('s', 'pgoutput')",
 		"SELECT pg_create_physical_replication_slot('s', false, false)",
 		"SELECT pg_catalog.pg_create_logical_replication_slot('s', 'pgoutput', temporary => false)",
+		"INSERT INTO t SELECT a FROM t TABLESAMPLE system_rows (10)",
 	}
 	for _, sql := range accepted {
 		checked, err := CheckWrite(sql)

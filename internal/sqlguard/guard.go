@@ -21,6 +21,8 @@ var allowedExplainOptions = map[string]bool{
 	"memory": true, "format": true,
 }
 
+var allowedSampleMethods = map[string]bool{"system": true, "bernoulli": true}
+
 type Statement interface {
 	Text() string
 	passedGuard()
@@ -205,6 +207,8 @@ func (w *readWalk) visit(cursor *ast.Cursor) bool {
 		w.err = errors.New("locking clauses such as FOR UPDATE are not allowed")
 	case *ast.FuncCall:
 		w.err = w.checkFunction(node)
+	case *ast.RangeTableSample:
+		w.err = checkSampleMethod(node)
 	case *ast.ParamRef:
 		w.maxParam = max(w.maxParam, node.Number)
 	}
@@ -224,6 +228,23 @@ func (w *readWalk) checkFunction(call *ast.FuncCall) error {
 	}
 	if IsResolvedThroughSearchPath(call) {
 		w.unqualified[name] = true
+	}
+	return nil
+}
+
+func checkSampleMethod(sample *ast.RangeTableSample) error {
+	if sample.Method == nil || len(sample.Method.Items) == 0 {
+		return errors.New("a tablesample method without a name is not allowed")
+	}
+	schema, name, err := splitName("tablesample method", sample.Method)
+	if err != nil {
+		return err
+	}
+	if schema != "" && schema != "pg_catalog" {
+		return fmt.Errorf("tablesample method %s.%s is not allowed: only pg_catalog methods may be schema-qualified", schema, name)
+	}
+	if !allowedSampleMethods[name] {
+		return fmt.Errorf("tablesample method %s is not allowed in read-only SQL: only system and bernoulli are", name)
 	}
 	return nil
 }
@@ -264,9 +285,13 @@ func functionName(call *ast.FuncCall) (string, string, error) {
 	if call.Funcname == nil || len(call.Funcname.Items) == 0 {
 		return "", "", errors.New("a function call without a name is not allowed")
 	}
-	parts := make([]string, len(call.Funcname.Items))
+	return splitName("function", call.Funcname)
+}
+
+func splitName(kind string, names *ast.NodeList) (string, string, error) {
+	parts := make([]string, len(names.Items))
 	plain := true
-	for i, item := range call.Funcname.Items {
+	for i, item := range names.Items {
 		part, ok := item.(*ast.String)
 		if !ok {
 			parts[i], plain = item.SqlString(), false
@@ -275,7 +300,7 @@ func functionName(call *ast.FuncCall) (string, string, error) {
 		parts[i] = part.SVal
 	}
 	if !plain || len(parts) > 2 {
-		return "", "", fmt.Errorf("function name %s is not allowed", strings.Join(parts, "."))
+		return "", "", fmt.Errorf("%s name %s is not allowed", kind, strings.Join(parts, "."))
 	}
 	if len(parts) == 1 {
 		return "", parts[0], nil
