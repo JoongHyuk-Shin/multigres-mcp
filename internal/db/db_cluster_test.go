@@ -170,6 +170,86 @@ func TestAFailedLookupOfNamesAfterADotSendsNothing(t *testing.T) {
 	}
 }
 
+func TestLongOrNonASCIINamesAfterADotAreSentOnlyOverUTF8(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	t.Cleanup(func() { setup.Close(context.Background()) })
+	cut := strings.Repeat("a", 60)
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE FUNCTION public."%sð"(int) RETURNS int LANGUAGE sql AS $$ SELECT 42 $$`, cut))
+	t.Cleanup(func() { testenv.Exec(t, setup, fmt.Sprintf(`DROP FUNCTION public."%sð"(int)`, cut)) })
+	long := cut + "\U0001D7D8"
+	u, err := url.Parse(testenv.GatewayURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := u.Query()
+	query.Set("client_encoding", "LATIN1")
+	u.RawQuery = query.Encode()
+	latin1, err := Open(Options{URL: u.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(latin1.Close)
+	for _, sql := range []string{
+		fmt.Sprintf(`SELECT (0)."%s" AS r`, long),
+		fmt.Sprintf(`SELECT f."%s" AS r FROM generate_series(0, 0) AS f`, long),
+		`SELECT t."é" FROM (SELECT 1 AS "é") AS t`,
+	} {
+		err := checkThenRead(t, latin1, sql)
+		if !errors.Is(err, ErrNotSent) || !strings.Contains(err.Error(), "client_encoding LATIN1 and server_encoding UTF8") || !strings.Contains(err.Error(), "without the table name in front") {
+			t.Errorf("%q over LATIN1: got %v, want it not sent, naming both encodings and how to read a column of that name", sql, err)
+		}
+	}
+	short := strings.Repeat("b", 59)
+	for _, sql := range []string{
+		"SELECT c.relname FROM pg_class c WHERE c.relname = 'pg_class'",
+		fmt.Sprintf("SELECT t.%s FROM (SELECT 1 AS %s) AS t", short, short),
+	} {
+		if err := checkThenRead(t, latin1, sql); err != nil {
+			t.Errorf("%q over LATIN1: %v", sql, err)
+		}
+	}
+	utf8 := gatewayDB(t)
+	for _, sql := range []string{
+		`SELECT t."é" FROM (SELECT 1 AS "é") AS t`,
+		fmt.Sprintf(`SELECT t."%s" FROM (SELECT 1 AS "%s") AS t`, long, long),
+	} {
+		if err := checkThenRead(t, utf8, sql); err != nil {
+			t.Errorf("%q over UTF8: %v", sql, err)
+		}
+	}
+}
+
+func TestLongNamesAfterADotAreNotSentOverADatabaseInAnotherEncoding(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	t.Cleanup(func() { setup.Close(context.Background()) })
+	database := fmt.Sprintf("mcp_euc_kr_%d", time.Now().UnixNano())
+	if _, err := setup.Exec(context.Background(), fmt.Sprintf("CREATE DATABASE %s ENCODING 'EUC_KR' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0", database)); err != nil {
+		t.Skipf("this server cannot make a database in another encoding (the Multigres gateway refuses CREATE DATABASE): %v", err)
+	}
+	t.Cleanup(func() { testenv.Exec(t, setup, fmt.Sprintf("DROP DATABASE %s WITH (FORCE)", database)) })
+	u, err := url.Parse(testenv.GatewayURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + database
+	query := u.Query()
+	query.Set("client_encoding", "UTF8")
+	u.RawQuery = query.Encode()
+	name := "a" + strings.Repeat("가", 30)
+	euc := testenv.Connect(t, u.String())
+	t.Cleanup(func() { euc.Close(context.Background()) })
+	testenv.Exec(t, euc, fmt.Sprintf(`CREATE FUNCTION public."%s"(int) RETURNS int LANGUAGE sql AS $$ SELECT 7 $$`, name))
+	d, err := Open(Options{URL: u.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	err = checkThenRead(t, d, fmt.Sprintf(`SELECT (0)."%s" AS r`, name))
+	if !errors.Is(err, ErrNotSent) || !strings.Contains(err.Error(), "client_encoding UTF8 and server_encoding EUC_KR") {
+		t.Errorf("got %v, want it not sent, naming both encodings", err)
+	}
+}
+
 func checkThenRead(t *testing.T, d *DB, sql string) error {
 	t.Helper()
 	checked, err := sqlguard.CheckRead(sql)

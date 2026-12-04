@@ -2,6 +2,8 @@ package db
 
 import (
 	"crypto/tls"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -51,5 +53,13 @@ func TestRetargetMovesEveryAttemptToTheNode(t *testing.T) {
 				t.Fatalf("%s: TLS checks the name %q", mode, target.tls.ServerName)
 			}
 		}
+	}
+}
+
+func TestAServerEncodingOtherThanUTF8LeavesLongOrNonASCIINamesUnchecked(t *testing.T) {
+	cut := "a" + strings.Repeat("가", 20)
+	got := namesReadByEncoding([]string{cut, "relname"}, "UTF8", "EUC_KR")
+	if len(got) != 1 || got[0] != strconv.Quote(cut) {
+		t.Fatalf("got %v, want only %q", got, cut)
 	}
 }

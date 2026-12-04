@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,7 +44,9 @@ const (
        (SELECT a.backend_start FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_catalog.pg_backend_pid()),
        (SELECT n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'hypopg'),
        CASE WHEN pg_catalog.pg_has_role('pg_read_all_settings', 'USAGE') THEN pg_catalog.current_setting('data_directory') END,
-       pg_catalog.current_setting('statement_timeout')`
+       pg_catalog.current_setting('statement_timeout'),
+       pg_catalog.current_setting('client_encoding'),
+       pg_catalog.current_setting('server_encoding')`
 	advisoryCountQuery  Query = "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid()"
 	advisoryUnlockQuery Query = "SELECT pg_catalog.pg_advisory_unlock_all()"
 	terminateQuery      Query = `SELECT pg_catalog.pg_terminate_backend(a.pid, 3000)
@@ -98,6 +102,8 @@ type Tx struct {
 	temporary      int64
 	settings       string
 	sessionTimeout string
+	clientEncoding string
+	serverEncoding string
 }
 
 func (t *Tx) BackendPID() int32 { return t.session.pid }
@@ -228,6 +234,9 @@ func (t *Tx) checkFieldCalls(ctx context.Context, names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
+	if unchecked := namesReadByEncoding(names, t.clientEncoding, t.serverEncoding); len(unchecked) > 0 {
+		return fmt.Errorf("%w: PostgreSQL shortens and lowercases a name after a dot by the connection's client_encoding and the database's server_encoding, so this server checks names that are not plain ASCII or are %d bytes or longer only when both are UTF8, and here they are client_encoding %s and server_encoding %s (%s); to read a column with one of these names, write the column name without the table name in front", ErrNotSent, shortestTruncatedName, t.clientEncoding, t.serverEncoding, strings.Join(unchecked, ", "))
+	}
 	functions, err := t.functionsNamed(ctx, fieldCallQuery, names)
 	if err != nil {
 		return fmt.Errorf("%w: could not check whether the names after a dot are function names: %w", ErrNotSent, err)
@@ -237,6 +246,33 @@ func (t *Tx) checkFieldCalls(ctx context.Context, names []string) error {
 		return nil
 	}
 	return fmt.Errorf("%w: PostgreSQL reads x.name and (expression).name as a call of the function name when there is no column or field of that name, and these functions are not allowed in read-only SQL (%s); to read a column with one of these names, write the column name without the table name in front", ErrNotSent, strings.Join(refused, ", "))
+}
+
+const (
+	maxIdentifierBytes    = 63
+	shortestTruncatedName = maxIdentifierBytes - utf8.UTFMax + 1
+)
+
+func namesReadByEncoding(names []string, clientEncoding, serverEncoding string) []string {
+	if clientEncoding == "UTF8" && serverEncoding == "UTF8" {
+		return nil
+	}
+	var unchecked []string
+	for _, name := range names {
+		if len(name) >= shortestTruncatedName || !isASCII(name) {
+			unchecked = append(unchecked, strconv.Quote(name))
+		}
+	}
+	return unchecked
+}
+
+func isASCII(name string) bool {
+	for i := 0; i < len(name); i++ {
+		if name[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 func refusedFieldCalls(functions []catalogFunction) []string {
@@ -400,7 +436,7 @@ func open(ctx context.Context, conn *pgx.Conn, begin control, plan Plan) (*Tx, e
 	}
 	tx := &Tx{conn: conn, plan: plan, settings: settings}
 	var schema, dataDirectory *string
-	if err := conn.QueryRow(ctx, string(sessionQuery)).Scan(&tx.session.pid, &tx.session.start, &schema, &dataDirectory, &tx.sessionTimeout); err != nil {
+	if err := conn.QueryRow(ctx, string(sessionQuery)).Scan(&tx.session.pid, &tx.session.start, &schema, &dataDirectory, &tx.sessionTimeout, &tx.clientEncoding, &tx.serverEncoding); err != nil {
 		return nil, err
 	}
 	watchSession(conn, tx.session)
