@@ -235,7 +235,7 @@ func (t *Tx) checkFieldCalls(ctx context.Context, names []string) error {
 		return nil
 	}
 	if unchecked := namesReadByEncoding(names, t.clientEncoding, t.serverEncoding); len(unchecked) > 0 {
-		return fmt.Errorf("%w: PostgreSQL shortens and lowercases a name after a dot by the connection's client_encoding and the database's server_encoding, so this server checks names that are not plain ASCII or are %d bytes or longer only when both are UTF8, and here they are client_encoding %s and server_encoding %s (%s); to read a column with one of these names, write the column name without the table name in front", ErrNotSent, shortestTruncatedName, t.clientEncoding, t.serverEncoding, strings.Join(unchecked, ", "))
+		return fmt.Errorf("%w: PostgreSQL reads the statement in the connection's client_encoding and shortens and lowercases names in the database's server_encoding, so this server checks names that are not plain ASCII or are %d bytes or longer only when both are UTF8, and here they are client_encoding %s and server_encoding %s (%s); to read a column with one of these names, write the column name without the table name in front", ErrNotSent, shortestTruncatedName, t.clientEncoding, t.serverEncoding, strings.Join(unchecked, ", "))
 	}
 	functions, err := t.functionsNamed(ctx, fieldCallQuery, names)
 	if err != nil {
