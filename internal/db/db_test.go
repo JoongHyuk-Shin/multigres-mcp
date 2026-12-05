@@ -23,16 +23,29 @@ func TestURLCannotChangeTheProtocol(t *testing.T) {
 	}
 }
 
-func TestURLCannotChangeHowPostgreSQLSplitsAStatement(t *testing.T) {
-	url := "postgres://u:p@gateway:15432/db?client_encoding=SJIS&standard_conforming_strings=off"
-	for _, readOnly := range []bool{true, false} {
-		cfg, err := connConfig(url, readOnly, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		encoding, conforming := cfg.RuntimeParams["client_encoding"], cfg.RuntimeParams["standard_conforming_strings"]
-		if encoding != "UTF8" || conforming != "on" {
-			t.Errorf("read only %t: client_encoding %q, standard_conforming_strings %q", readOnly, encoding, conforming)
+func TestURLCannotChangeTheSettingsTheServerConnectsWith(t *testing.T) {
+	ours := map[string]string{"client_encoding": "UTF8", "standard_conforming_strings": "on", "application_name": ApplicationName}
+	for _, query := range []string{
+		"client_encoding=SJIS&standard_conforming_strings=off&application_name=other",
+		"Client_Encoding=SJIS&STANDARD_CONFORMING_STRINGS=off&Application_Name=other",
+	} {
+		for _, readOnly := range []bool{true, false} {
+			cfg, err := connConfig("postgres://u:p@gateway:15432/db?"+query, readOnly, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for key, value := range cfg.RuntimeParams {
+				for name, want := range ours {
+					if strings.EqualFold(key, name) && (key != name || value != want) {
+						t.Errorf("%s, read only %t: the connection sends %s=%s", query, readOnly, key, value)
+					}
+				}
+			}
+			for name, want := range ours {
+				if cfg.RuntimeParams[name] != want {
+					t.Errorf("%s, read only %t: %s is %q, want %q", query, readOnly, name, cfg.RuntimeParams[name], want)
+				}
+			}
 		}
 	}
 }

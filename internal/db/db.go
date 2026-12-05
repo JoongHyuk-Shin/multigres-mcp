@@ -171,9 +171,9 @@ func connConfig(url string, readOnly bool, handler handlerBuilder) (*pgx.ConnCon
 		cfg.ConnectTimeout = openTimeout
 	}
 	cfg.DefaultQueryExecMode = pgx.QueryExecModeExec
-	cfg.RuntimeParams["application_name"] = ApplicationName
-	cfg.RuntimeParams["client_encoding"] = clientEncoding
-	cfg.RuntimeParams["standard_conforming_strings"] = conformingStrings
+	setStartupParameter(cfg.RuntimeParams, "application_name", ApplicationName)
+	setStartupParameter(cfg.RuntimeParams, "client_encoding", clientEncoding)
+	setStartupParameter(cfg.RuntimeParams, "standard_conforming_strings", conformingStrings)
 	if readOnly {
 		cfg.RuntimeParams["options"] = strings.TrimSpace(cfg.RuntimeParams["options"] + " " + readOnlyOption)
 	}
@@ -181,6 +181,15 @@ func connConfig(url string, readOnly bool, handler handlerBuilder) (*pgx.ConnCon
 		cfg.BuildContextWatcherHandler = handler
 	}
 	return cfg, nil
+}
+
+func setStartupParameter(params map[string]string, name, value string) {
+	for key := range params {
+		if strings.EqualFold(key, name) {
+			delete(params, key)
+		}
+	}
+	params[name] = value
 }
 
 func redactURLError(err error) error {
