@@ -46,6 +46,7 @@ const (
        CASE WHEN pg_catalog.pg_has_role('pg_read_all_settings', 'USAGE') THEN pg_catalog.current_setting('data_directory') END,
        pg_catalog.current_setting('statement_timeout'),
        pg_catalog.current_setting('client_encoding'),
+       pg_catalog.current_setting('standard_conforming_strings'),
        pg_catalog.current_setting('server_encoding')`
 	advisoryCountQuery  Query = "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid()"
 	advisoryUnlockQuery Query = "SELECT pg_catalog.pg_advisory_unlock_all()"
@@ -102,7 +103,6 @@ type Tx struct {
 	temporary      int64
 	settings       string
 	sessionTimeout string
-	clientEncoding string
 	serverEncoding string
 }
 
@@ -234,8 +234,8 @@ func (t *Tx) checkFieldCalls(ctx context.Context, names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	if unchecked := namesReadByEncoding(names, t.clientEncoding, t.serverEncoding); len(unchecked) > 0 {
-		return fmt.Errorf("%w: PostgreSQL reads the statement in the connection's client_encoding and shortens and lowercases names in the database's server_encoding, so this server checks names that are not plain ASCII or are %d bytes or longer only when both are UTF8, and here they are client_encoding %s and server_encoding %s (%s); to read a column with one of these names, write the column name without the table name in front", ErrNotSent, shortestTruncatedName, t.clientEncoding, t.serverEncoding, strings.Join(unchecked, ", "))
+	if unchecked := namesReadByEncoding(names, t.serverEncoding); len(unchecked) > 0 {
+		return fmt.Errorf("%w: PostgreSQL shortens and lowercases names in the database's server_encoding, so this server checks names that are not plain ASCII or are %d bytes or longer only when server_encoding is UTF8, and here it is %s (%s); to read a column with one of these names, write the column name without the table name in front", ErrNotSent, shortestTruncatedName, t.serverEncoding, strings.Join(unchecked, ", "))
 	}
 	functions, err := t.functionsNamed(ctx, fieldCallQuery, names)
 	if err != nil {
@@ -253,8 +253,8 @@ const (
 	shortestTruncatedName = maxIdentifierBytes - utf8.UTFMax + 1
 )
 
-func namesReadByEncoding(names []string, clientEncoding, serverEncoding string) []string {
-	if clientEncoding == "UTF8" && serverEncoding == "UTF8" {
+func namesReadByEncoding(names []string, serverEncoding string) []string {
+	if serverEncoding == "UTF8" {
 		return nil
 	}
 	var unchecked []string
@@ -436,7 +436,11 @@ func open(ctx context.Context, conn *pgx.Conn, begin control, plan Plan) (*Tx, e
 	}
 	tx := &Tx{conn: conn, plan: plan, settings: settings}
 	var schema, dataDirectory *string
-	if err := conn.QueryRow(ctx, string(sessionQuery)).Scan(&tx.session.pid, &tx.session.start, &schema, &dataDirectory, &tx.sessionTimeout, &tx.clientEncoding, &tx.serverEncoding); err != nil {
+	var encoding, conforming string
+	if err := conn.QueryRow(ctx, string(sessionQuery)).Scan(&tx.session.pid, &tx.session.start, &schema, &dataDirectory, &tx.sessionTimeout, &encoding, &conforming, &tx.serverEncoding); err != nil {
+		return nil, err
+	}
+	if err := checkStatementReading(encoding, conforming); err != nil {
 		return nil, err
 	}
 	watchSession(conn, tx.session)
@@ -458,6 +462,13 @@ func open(ctx context.Context, conn *pgx.Conn, begin control, plan Plan) (*Tx, e
 		return nil, err
 	}
 	return tx, nil
+}
+
+func checkStatementReading(encoding, conforming string) error {
+	if encoding == clientEncoding && conforming == conformingStrings {
+		return nil
+	}
+	return fmt.Errorf("this session has client_encoding %s and standard_conforming_strings %s, so nothing was sent: this server checks a statement as PostgreSQL reads it with client_encoding %s and standard_conforming_strings %s and connects with those values, but the Multigres gateway applies -c settings from the options of DATABASE_URI or PGOPTIONS over them, and a session can change them after connecting; remove these settings from those options", encoding, conforming, clientEncoding, conformingStrings)
 }
 
 func (t *Tx) cleanup(ctx context.Context, report *Report) error {

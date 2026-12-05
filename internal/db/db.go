@@ -22,6 +22,9 @@ const (
 	readOnlyOption  = "-c default_transaction_read_only=on"
 	readPoolSize    = 4
 	writePoolSize   = 2
+
+	clientEncoding    = "UTF8"
+	conformingStrings = "on"
 )
 
 var ErrWritesDisabled = errors.New("writes are available only in unrestricted mode")
@@ -169,6 +172,8 @@ func connConfig(url string, readOnly bool, handler handlerBuilder) (*pgx.ConnCon
 	}
 	cfg.DefaultQueryExecMode = pgx.QueryExecModeExec
 	cfg.RuntimeParams["application_name"] = ApplicationName
+	cfg.RuntimeParams["client_encoding"] = clientEncoding
+	cfg.RuntimeParams["standard_conforming_strings"] = conformingStrings
 	if readOnly {
 		cfg.RuntimeParams["options"] = strings.TrimSpace(cfg.RuntimeParams["options"] + " " + readOnlyOption)
 	}

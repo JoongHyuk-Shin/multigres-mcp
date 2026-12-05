@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -170,53 +171,146 @@ func TestAFailedLookupOfNamesAfterADotSendsNothing(t *testing.T) {
 	}
 }
 
-func TestLongOrNonASCIINamesAfterADotAreSentOnlyOverUTF8(t *testing.T) {
-	setup := testenv.Connect(t, testenv.GatewayURL())
-	t.Cleanup(func() { setup.Close(context.Background()) })
-	cut := strings.Repeat("a", 60)
-	testenv.Exec(t, setup, fmt.Sprintf(`CREATE FUNCTION public."%sð"(int) RETURNS int LANGUAGE sql AS $$ SELECT 42 $$`, cut))
-	t.Cleanup(func() { testenv.Exec(t, setup, fmt.Sprintf(`DROP FUNCTION public."%sð"(int)`, cut)) })
-	long := cut + "\U0001D7D8"
+func TestLongOrNonASCIINamesAfterADotAreSentOverUTF8(t *testing.T) {
+	long := strings.Repeat("a", 60) + "\U0001D7D8"
+	d := gatewayDB(t)
+	for _, sql := range []string{
+		`SELECT t."é" FROM (SELECT 1 AS "é") AS t`,
+		fmt.Sprintf(`SELECT t."%s" FROM (SELECT 1 AS "%s") AS t`, long, long),
+	} {
+		if err := checkThenRead(t, d, sql); err != nil {
+			t.Errorf("%q over UTF8: %v", sql, err)
+		}
+	}
+}
+
+func TestTheURLCannotMakePostgreSQLSplitAStatementDifferently(t *testing.T) {
+	for _, c := range []struct {
+		setting, value, sql string
+		columns, values     []string
+	}{
+		{"client_encoding", "SJIS", `SELECT E'ぁ\', pg_terminate_backend(0) --'`, []string{"?column?"}, []string{`ぁ', pg_terminate_backend(0) --`}},
+		{"standard_conforming_strings", "off", `SELECT 'x\' AS a, ' , pg_terminate_backend(0) --'`, []string{"a", "?column?"}, []string{`x\`, ` , pg_terminate_backend(0) --`}},
+	} {
+		d, err := Open(Options{URL: gatewayURLWith(t, c.setting, c.value)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(d.Close)
+		columns, values, err := readChecked(t, d, c.sql)
+		if err != nil || !slices.Equal(columns, c.columns) || !slices.Equal(values, c.values) {
+			t.Errorf("%s=%s in the URL: %q came back as columns %q with values %q (%v), want %q with %q as the read check read it", c.setting, c.value, c.sql, columns, values, err, c.columns, c.values)
+		}
+	}
+}
+
+func TestASessionThatSplitsStatementsDifferentlyIsSentNothing(t *testing.T) {
+	for _, c := range []struct{ setting, value string }{{"client_encoding", "SJIS"}, {"standard_conforming_strings", "off"}} {
+		options := gatewayURLWith(t, "options", fmt.Sprintf("-c %s=%s", c.setting, c.value))
+		requireGatewayKeepsOption(t, options, c.setting, c.value)
+		d, err := Open(Options{URL: options, Writable: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(d.Close)
+		for mode, run := range map[string]func(context.Context, Plan, func(context.Context, *Tx) error) (Report, error){"read": d.Read, "write": d.Write} {
+			called := false
+			_, err := run(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
+				called = true
+				return nil
+			})
+			if called || err == nil || !strings.Contains(err.Error(), c.setting+" "+c.value) || !strings.Contains(err.Error(), "options of DATABASE_URI or PGOPTIONS") {
+				t.Errorf("%s with -c %s=%s in options: called %t, error %v; want nothing sent and an error naming the value and where to remove it", mode, c.setting, c.value, called, err)
+			}
+		}
+	}
+	d, err := Open(Options{URL: testenv.NodeURL(testenv.PrimaryPort(t)), Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	plan := Plan{Timeout: 5 * time.Second}
+	if _, err := d.Write(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		_, err := tx.conn.Exec(ctx, "SET client_encoding = 'SJIS'")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	_, err = d.Write(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		called = true
+		return nil
+	})
+	if called || err == nil || !strings.Contains(err.Error(), "client_encoding SJIS") {
+		t.Errorf("after the session changed client_encoding: called %t, error %v; want nothing sent", called, err)
+	}
+	var encoding string
+	if _, err := d.Write(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		return tx.QueryRow(ctx, "SELECT pg_catalog.current_setting('client_encoding')").Scan(&encoding)
+	}); err != nil || encoding != "UTF8" {
+		t.Errorf("the call after a refused session should run on a new connection in UTF8: %q, %v", encoding, err)
+	}
+}
+
+func gatewayURLWith(t *testing.T, key, value string) string {
+	t.Helper()
 	u, err := url.Parse(testenv.GatewayURL())
 	if err != nil {
 		t.Fatal(err)
 	}
 	query := u.Query()
-	query.Set("client_encoding", "LATIN1")
-	u.RawQuery = query.Encode()
-	latin1, err := Open(Options{URL: u.String()})
+	query.Set(key, value)
+	u.RawQuery = strings.ReplaceAll(query.Encode(), "+", "%20")
+	return u.String()
+}
+
+func requireGatewayKeepsOption(t *testing.T, url, setting, value string) {
+	t.Helper()
+	cfg, err := connConfig(url, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(latin1.Close)
-	for _, sql := range []string{
-		fmt.Sprintf(`SELECT (0)."%s" AS r`, long),
-		fmt.Sprintf(`SELECT f."%s" AS r FROM generate_series(0, 0) AS f`, long),
-		`SELECT t."é" FROM (SELECT 1 AS "é") AS t`,
-	} {
-		err := checkThenRead(t, latin1, sql)
-		if !errors.Is(err, ErrNotSent) || !strings.Contains(err.Error(), "client_encoding LATIN1 and server_encoding UTF8") || !strings.Contains(err.Error(), "without the table name in front") {
-			t.Errorf("%q over LATIN1: got %v, want it not sent, naming both encodings and how to read a column of that name", sql, err)
-		}
+	conn, err := pgx.ConnectConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	short := strings.Repeat("b", 59)
-	for _, sql := range []string{
-		"SELECT c.relname FROM pg_class c WHERE c.relname = 'pg_class'",
-		fmt.Sprintf("SELECT t.%s FROM (SELECT 1 AS %s) AS t", short, short),
-	} {
-		if err := checkThenRead(t, latin1, sql); err != nil {
-			t.Errorf("%q over LATIN1: %v", sql, err)
-		}
+	defer conn.Close(context.Background())
+	var got string
+	if err := conn.QueryRow(context.Background(), "SELECT pg_catalog.current_setting($1)", setting).Scan(&got); err != nil {
+		t.Fatal(err)
 	}
-	utf8 := gatewayDB(t)
-	for _, sql := range []string{
-		`SELECT t."é" FROM (SELECT 1 AS "é") AS t`,
-		fmt.Sprintf(`SELECT t."%s" FROM (SELECT 1 AS "%s") AS t`, long, long),
-	} {
-		if err := checkThenRead(t, utf8, sql); err != nil {
-			t.Errorf("%q over UTF8: %v", sql, err)
-		}
+	if got != value {
+		t.Fatalf("the gateway no longer lets -c %s=%s in options win over the connection's own value (the session has %s); this test needs another way to reach such a session", setting, value, got)
 	}
+}
+
+func readChecked(t *testing.T, d *DB, sql string) ([]string, []string, error) {
+	t.Helper()
+	checked, err := sqlguard.CheckRead(sql)
+	if err != nil {
+		t.Fatalf("%q: %v", sql, err)
+	}
+	var columns, values []string
+	_, err = d.Read(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
+		if err := tx.CheckShadowing(ctx, checked); err != nil {
+			return err
+		}
+		rows, err := tx.QueryChecked(ctx, checked)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for _, field := range rows.FieldDescriptions() {
+			columns = append(columns, field.Name)
+		}
+		for rows.Next() {
+			for _, raw := range rows.RawValues() {
+				values = append(values, string(raw))
+			}
+		}
+		return rows.Err()
+	})
+	return columns, values, err
 }
 
 func TestLongNamesAfterADotAreNotSentOverADatabaseInAnotherEncoding(t *testing.T) {
@@ -245,8 +339,8 @@ func TestLongNamesAfterADotAreNotSentOverADatabaseInAnotherEncoding(t *testing.T
 	}
 	t.Cleanup(d.Close)
 	err = checkThenRead(t, d, fmt.Sprintf(`SELECT (0)."%s" AS r`, name))
-	if !errors.Is(err, ErrNotSent) || !strings.Contains(err.Error(), "client_encoding UTF8 and server_encoding EUC_KR") {
-		t.Errorf("got %v, want it not sent, naming both encodings", err)
+	if !errors.Is(err, ErrNotSent) || !strings.Contains(err.Error(), "server_encoding is UTF8, and here it is EUC_KR") || !strings.Contains(err.Error(), "without the table name in front") {
+		t.Errorf("got %v, want it not sent, naming the server encoding and how to read a column of that name", err)
 	}
 }
 

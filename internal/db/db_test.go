@@ -2,6 +2,7 @@ package db
 
 import (
 	"crypto/tls"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +19,20 @@ func TestURLCannotChangeTheProtocol(t *testing.T) {
 		}
 		if cfg.DefaultQueryExecMode != pgx.QueryExecModeExec {
 			t.Errorf("read only %t: the protocol is %v", readOnly, cfg.DefaultQueryExecMode)
+		}
+	}
+}
+
+func TestURLCannotChangeHowPostgreSQLSplitsAStatement(t *testing.T) {
+	url := "postgres://u:p@gateway:15432/db?client_encoding=SJIS&standard_conforming_strings=off"
+	for _, readOnly := range []bool{true, false} {
+		cfg, err := connConfig(url, readOnly, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoding, conforming := cfg.RuntimeParams["client_encoding"], cfg.RuntimeParams["standard_conforming_strings"]
+		if encoding != "UTF8" || conforming != "on" {
+			t.Errorf("read only %t: client_encoding %q, standard_conforming_strings %q", readOnly, encoding, conforming)
 		}
 	}
 }
@@ -58,8 +73,10 @@ func TestRetargetMovesEveryAttemptToTheNode(t *testing.T) {
 
 func TestAServerEncodingOtherThanUTF8LeavesLongOrNonASCIINamesUnchecked(t *testing.T) {
 	cut := "a" + strings.Repeat("가", 20)
-	got := namesReadByEncoding([]string{cut, "relname"}, "UTF8", "EUC_KR")
-	if len(got) != 1 || got[0] != strconv.Quote(cut) {
-		t.Fatalf("got %v, want only %q", got, cut)
+	sixty, fiftyNine := strings.Repeat("a", 60), strings.Repeat("b", 59)
+	got := namesReadByEncoding([]string{cut, "é", sixty, fiftyNine, "relname"}, "EUC_KR")
+	want := []string{strconv.Quote(cut), strconv.Quote("é"), strconv.Quote(sixty)}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
