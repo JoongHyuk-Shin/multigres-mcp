@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestURLCannotChangeTheProtocol(t *testing.T) {
@@ -29,24 +30,25 @@ func TestURLCannotChangeTheSettingsTheServerConnectsWith(t *testing.T) {
 		"client_encoding=SJIS&standard_conforming_strings=off&application_name=other",
 		"Client_Encoding=SJIS&STANDARD_CONFORMING_STRINGS=off&Application_Name=other",
 	} {
-		for _, readOnly := range []bool{true, false} {
-			cfg, err := connConfig("postgres://u:p@gateway:15432/db?"+query, readOnly, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for key, value := range cfg.RuntimeParams {
+		d, err := Open(Options{URL: "postgres://u:p@gateway:15432/db?" + query, Writable: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for pool, cfg := range map[string]*pgxpool.Config{"read": d.read.Config(), "write": d.write.Config(), "cancel": d.canceler.pool.Config()} {
+			for key, value := range cfg.ConnConfig.RuntimeParams {
 				for name, want := range ours {
 					if strings.EqualFold(key, name) && (key != name || value != want) {
-						t.Errorf("%s, read only %t: the connection sends %s=%s", query, readOnly, key, value)
+						t.Errorf("%s, %s pool: the connection sends %s=%s", query, pool, key, value)
 					}
 				}
 			}
 			for name, want := range ours {
-				if cfg.RuntimeParams[name] != want {
-					t.Errorf("%s, read only %t: %s is %q, want %q", query, readOnly, name, cfg.RuntimeParams[name], want)
+				if got := cfg.ConnConfig.RuntimeParams[name]; got != want {
+					t.Errorf("%s, %s pool: %s is %q, want %q", query, pool, name, got, want)
 				}
 			}
 		}
+		d.Close()
 	}
 }
 

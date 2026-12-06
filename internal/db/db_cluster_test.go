@@ -763,16 +763,21 @@ END $$`, schema))
 
 func TestReadNodeConnectsToThatNode(t *testing.T) {
 	primaryPort := testenv.PrimaryPort(t)
+	url := gatewayURLWith(t, "Client_Encoding", "SJIS")
 	for _, port := range testenv.NodePorts() {
 		var recovering bool
-		err := ReadNode(context.Background(), testenv.GatewayURL(), testenv.NodeHost(), port, Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
-			return tx.QueryRow(ctx, "SELECT pg_is_in_recovery()").Scan(&recovering)
+		var encoding string
+		err := ReadNode(context.Background(), url, testenv.NodeHost(), port, Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
+			return tx.QueryRow(ctx, "SELECT pg_is_in_recovery(), pg_catalog.current_setting('client_encoding')").Scan(&recovering, &encoding)
 		})
 		if err != nil {
-			t.Fatalf("port %d: %v", port, err)
+			t.Fatalf("port %d with Client_Encoding=SJIS in the URL: %v", port, err)
 		}
 		if recovering != (port != primaryPort) {
 			t.Fatalf("port %d: pg_is_in_recovery() = %t, so the connection did not reach that node", port, recovering)
+		}
+		if encoding != "UTF8" {
+			t.Fatalf("port %d: client_encoding %s", port, encoding)
 		}
 	}
 }
