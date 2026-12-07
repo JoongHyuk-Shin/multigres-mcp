@@ -89,6 +89,7 @@ ORDER BY 1, 2`
 
 var (
 	endResetTemplate = hypopgResetTemplate
+	createTemplate   = hypopgCreateTemplate
 	sizeTemplate     = hypopgSizeTemplate
 	endSessionQuery  = terminateQuery
 )
@@ -185,7 +186,7 @@ func (t *Tx) CreateHypotheticalIndex(ctx context.Context, definition string) (ui
 	}
 	var oid uint32
 	var name string
-	err := t.conn.QueryRow(ctx, t.hypopg(hypopgCreateTemplate), definition).Scan(&oid, &name)
+	err := t.conn.QueryRow(ctx, t.hypopg(createTemplate), definition).Scan(&oid, &name)
 	return oid, name, err
 }
 

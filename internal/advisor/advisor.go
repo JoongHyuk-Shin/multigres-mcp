@@ -51,6 +51,12 @@ type NotIndexable struct {
 	Reason string `json:"reason"`
 }
 
+type Refused struct {
+	Table      string `json:"table"`
+	Candidates int    `json:"candidate_indexes"`
+	Reason     string `json:"reason"`
+}
+
 type Recommendation struct {
 	Definition string
 	Table      string
@@ -73,6 +79,7 @@ type Analysis struct {
 	Skipped          []Skipped
 	NoStatistics     []string
 	NotIndexable     []NotIndexable
+	Refused          []Refused
 	Candidates       int
 	BaseCost         float64
 	FinalCost        float64
@@ -106,6 +113,7 @@ type session struct {
 	deadline   time.Time
 	indexed    int
 	longText   int
+	refused    []*candidate
 	rejected   rejections
 }
 
@@ -455,6 +463,11 @@ func (s *session) measureCandidates(ctx context.Context, analysis *Analysis, des
 			analysis.NotIndexable = append(analysis.NotIndexable, NotIndexable{Index: c.definition, Reason: describe(err)})
 			continue
 		}
+		if isInsufficientPrivilege(err) {
+			s.refused = append(s.refused, c)
+			analysis.refuse(c.table.String(), describe(err))
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("hypothetical index %q: %w", c.definition, err)
 		}
@@ -470,6 +483,21 @@ func (s *session) measureCandidates(ctx context.Context, analysis *Analysis, des
 func isNoDefaultOperatorClass(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "42704"
+}
+
+func isInsufficientPrivilege(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501"
+}
+
+func (a *Analysis) refuse(table, reason string) {
+	for i := range a.Refused {
+		if a.Refused[i].Table == table && a.Refused[i].Reason == reason {
+			a.Refused[i].Candidates++
+			return
+		}
+	}
+	a.Refused = append(a.Refused, Refused{Table: table, Candidates: 1, Reason: reason})
 }
 
 func (s *session) greedy(ctx context.Context, base int64, budgetMB int) ([]int, bool, error) {
@@ -533,16 +561,18 @@ func objective(cost float64, space int64) float64 {
 func (s *session) baseSize(ctx context.Context) (int64, error) {
 	seen := map[uint32]bool{}
 	var total int64
-	for _, c := range s.candidates {
-		if seen[c.table.oid] {
-			continue
+	for _, group := range [][]*candidate{s.candidates, s.refused} {
+		for _, c := range group {
+			if seen[c.table.oid] {
+				continue
+			}
+			seen[c.table.oid] = true
+			size, err := tableSize(ctx, s.tx, c.table.oid)
+			if err != nil {
+				return 0, err
+			}
+			total += size
 		}
-		seen[c.table.oid] = true
-		size, err := tableSize(ctx, s.tx, c.table.oid)
-		if err != nil {
-			return 0, err
-		}
-		total += size
 	}
 	return total, nil
 }
@@ -632,12 +662,12 @@ func (s *session) noRecommendation(analysis *Analysis, budgetMB int) string {
 }
 
 func (s *session) noCandidate(notIndexable int) string {
-	possible := s.indexed + s.longText + notIndexable
+	possible := s.indexed + s.longText + notIndexable + len(s.refused)
 	if possible == 0 {
 		return "no candidate index, because the analyzed queries filter, join, sort or group on no column of an ordinary user table"
 	}
-	return fmt.Sprintf("no candidate index; the columns the analyzed queries filter, join, sort or group on give %d possible indexes of 1 to %d columns; already a btree index: %d; include a text column (text, or varchar or char longer than %d or without a length) with no statistics or wider than %.0f bytes on average: %d; cannot be built with btree (listed above): %d",
-		possible, maxIndexWidth, s.indexed, maxTextLength, longTextWidth, s.longText, notIndexable)
+	return fmt.Sprintf("no candidate index; the columns the analyzed queries filter, join, sort or group on give %d possible indexes of 1 to %d columns; already a btree index: %d; include a text column (text, or varchar or char longer than %d or without a length) with no statistics or wider than %.0f bytes on average: %d; cannot be built with btree (listed above): %d; refused by hypopg (listed above): %d",
+		possible, maxIndexWidth, s.indexed, maxTextLength, longTextWidth, s.longText, notIndexable, len(s.refused))
 }
 
 func configKey(config []int) string {

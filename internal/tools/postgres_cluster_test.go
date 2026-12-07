@@ -450,6 +450,53 @@ ANALYZE %[1]s.orders`, schema))
 	mustContain(t, text, `USING btree (\"customer_id\")`, "tags", "no default operator class", cleanEnd)
 }
 
+func TestIndexAdvisorGoesOnPastIndexesHypopgRefuses(t *testing.T) {
+	schema := testenv.Schema(t, "refused")
+	testenv.Exec(t, gateway(t), fmt.Sprintf(`CREATE TABLE %[1]s.open_orders (id int, customer_id int, amount numeric);
+INSERT INTO %[1]s.open_orders SELECT g, g %% 1000, g FROM generate_series(1, 50000) g;
+CREATE TABLE %[1]s.guarded_orders AS SELECT * FROM %[1]s.open_orders;
+CREATE TABLE %[1]s.broken_orders AS SELECT * FROM %[1]s.open_orders;
+ANALYZE %[1]s.open_orders; ANALYZE %[1]s.guarded_orders; ANALYZE %[1]s.broken_orders;
+CREATE FUNCTION %[1]s.refuse(definition text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+	IF strpos(definition, '"guarded_orders"') > 0 THEN
+		RAISE EXCEPTION 'hypopg: cannot use hypothetical indexes on table "guarded_orders" with row-level security' USING ERRCODE = 'insufficient_privilege';
+	END IF;
+	IF strpos(definition, '"broken_orders"') > 0 THEN
+		RAISE EXCEPTION 'hypopg broke' USING ERRCODE = 'internal_error';
+	END IF;
+	RETURN definition;
+END $$`, schema))
+	twin := testenv.Schema(t, "refusedtwin")
+	testenv.Exec(t, gateway(t), fmt.Sprintf("CREATE TABLE %[1]s.guarded_orders AS SELECT * FROM %[2]s.open_orders; ANALYZE %[1]s.guarded_orders", twin, schema))
+	defer db.RefuseIndexCreation(schema + ".refuse")()
+	h := newHarness(t, clusterConfig(config.Restricted))
+	open := fmt.Sprintf("SELECT * FROM %s.open_orders WHERE customer_id = 42", schema)
+	guarded := fmt.Sprintf("SELECT * FROM %s.guarded_orders WHERE customer_id = 42 AND amount = 3", schema)
+	refused := func(rows ...string) string {
+		return "candidate indexes left out because hypopg refused to create them for the connected role, by table and reason (queries on these tables are still costed):\n[\n" + strings.Join(rows, ",\n") + "\n]\n"
+	}
+	row := func(in string, candidates int) string {
+		return fmt.Sprintf(`  {
+    "table": "%s.guarded_orders",
+    "candidate_indexes": %d,
+    "reason": "hypopg: cannot use hypothetical indexes on table \"guarded_orders\" with row-level security (SQLSTATE 42501)"
+  }`, in, candidates)
+	}
+
+	both := h.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded, open}})
+	mustContain(t, both, "queries analyzed: 2, skipped: 0, candidate indexes: 1\n", refused(row(schema, 3)), fmt.Sprintf(`"definition": "CREATE INDEX ON \"%s\".\"open_orders\" USING btree (\"customer_id\")"`, schema), cleanEnd)
+
+	only := h.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded, fmt.Sprintf("SELECT * FROM %s.guarded_orders WHERE customer_id = 42", twin)}})
+	mustContain(t, only, refused(row(schema, 3), row(twin, 1))+"no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 4 possible indexes of 1 to 3 columns; already a btree index: 0; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics or wider than 40 bytes on average: 0; cannot be built with btree (listed above): 0; refused by hypopg (listed above): 4\n")
+
+	text, isError := h.call("analyze_query_indexes", queryIndexesInput{Queries: []string{fmt.Sprintf("SELECT * FROM %s.broken_orders WHERE customer_id = 42", schema)}})
+	if !isError {
+		t.Fatalf("an error other than a refusal is not the result's error:\n%s", text)
+	}
+	mustContain(t, text, "hypopg broke (SQLSTATE XX000)")
+}
+
 func TestIndexAdvisorReadsDatabaseQualifiedNames(t *testing.T) {
 	schema := ordersSchema(t, "dbname")
 	setup := gateway(t)
@@ -511,7 +558,7 @@ ANALYZE %[1]s.wide; ANALYZE %[1]s.narrow`, schema))
 	}{
 		{"nothing analyzed", "SELECT 1", 0, "no recommendation: no query was analyzed"},
 		{"no column to index", "SELECT count(*) FROM %s.wide", 0, "no recommendation: no candidate index, because the analyzed queries filter, join, sort or group on no column of an ordinary user table"},
-		{"every possible index left out", "SELECT * FROM %s.wide WHERE id = 5 AND pad = 'x' AND tags::text = 'x'", 0, "no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 7 possible indexes of 1 to 3 columns; already a btree index: 1; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics or wider than 40 bytes on average: 4; cannot be built with btree (listed above): 2"},
+		{"every possible index left out", "SELECT * FROM %s.wide WHERE id = 5 AND pad = 'x' AND tags::text = 'x'", 0, "no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 7 possible indexes of 1 to 3 columns; already a btree index: 1; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics or wider than 40 bytes on average: 4; cannot be built with btree (listed above): 2; refused by hypopg (listed above): 0"},
 		{"over the size budget", "SELECT * FROM %s.wide WHERE a = 42", 1, searched(1, 1, 0, 0)},
 		{"small gain", "SELECT * FROM %s.narrow WHERE b < 45", 0, searched(10000, 0, 1, 0)},
 		{"too little for its size", "SELECT * FROM %s.narrow WHERE b < 8", 0, searched(10000, 0, 0, 1)},

@@ -13,6 +13,11 @@ func BreakEndReset() (restore func()) {
 	return func() { endResetTemplate = hypopgResetTemplate }
 }
 
+func RefuseIndexCreation(function string) (restore func()) {
+	createTemplate = Query("SELECT indexrelid, indexname FROM %[1]s.hypopg_create_index(" + function + "($1))")
+	return func() { createTemplate = hypopgCreateTemplate }
+}
+
 func BreakIndexSize() (restore func()) {
 	sizeTemplate = "SELECT %[1]s.hypopg_relation_size($1) / 0"
 	return func() { sizeTemplate = hypopgSizeTemplate }

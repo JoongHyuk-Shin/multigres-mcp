@@ -376,6 +376,9 @@ func writeRecommendations(out *output, analysis *advisor.Analysis) {
 	if len(analysis.NotIndexable) > 0 {
 		out.JSON("candidate indexes left out because Postgres cannot build them with btree", analysis.NotIndexable)
 	}
+	if len(analysis.Refused) > 0 {
+		out.JSON("candidate indexes left out because hypopg refused to create them for the connected role, by table and reason (queries on these tables are still costed)", analysis.Refused)
+	}
 	if len(analysis.Recommendations) == 0 {
 		out.Line("no recommendation: %s", analysis.NoRecommendation)
 	} else {
