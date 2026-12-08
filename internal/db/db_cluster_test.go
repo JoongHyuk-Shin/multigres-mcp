@@ -252,6 +252,72 @@ func TestASessionThatSplitsStatementsDifferentlyIsSentNothing(t *testing.T) {
 	}
 }
 
+const readOnlyDefaultQuery Query = "SELECT pg_catalog.current_setting('default_transaction_read_only')"
+
+func TestURLCannotTurnOffTheReadOnlyDefault(t *testing.T) {
+	plan := Plan{Timeout: 5 * time.Second}
+	for _, name := range []string{"default_transaction_read_only", "Default_Transaction_Read_Only"} {
+		url := gatewayURLWith(t, name, "off")
+		for _, port := range testenv.NodePorts() {
+			var value string
+			err := ReadNode(context.Background(), url, testenv.NodeHost(), port, plan, func(ctx context.Context, tx *Tx) error {
+				return tx.QueryRow(ctx, readOnlyDefaultQuery).Scan(&value)
+			})
+			if err != nil || value != "on" {
+				t.Errorf("node %d with %s=off in the URL: default_transaction_read_only %q, error %v", port, name, value, err)
+			}
+		}
+	}
+}
+
+func TestAReadSessionWithoutTheReadOnlyDefaultIsSentNothing(t *testing.T) {
+	plan := Plan{Timeout: 5 * time.Second}
+	d := singleSessionDB(t, testenv.NodeURL(testenv.PrimaryPort(t)), true)
+	read := func() (bool, string, error) {
+		called, value := false, ""
+		_, err := d.Read(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+			called = true
+			return tx.QueryRow(ctx, readOnlyDefaultQuery).Scan(&value)
+		})
+		return called, value, err
+	}
+	if called, value, err := read(); !called || value != "on" || err != nil {
+		t.Fatalf("first read in a session that connected with %s: called %t, default_transaction_read_only %q, error %v", readOnlyOption, called, value, err)
+	}
+	if _, err := d.Write(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		_, err := tx.conn.Exec(ctx, "SET default_transaction_read_only = off")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	if _, err := d.Write(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		called = true
+		return nil
+	}); err != nil || !called {
+		t.Errorf("write after the session turned the default off: called %t, error %v; want it run, since the server does not set this for writes", called, err)
+	}
+	if called, _, err := read(); called || !isReadOnlyDefaultRefusal(err) {
+		t.Errorf("read after the session turned the default off: called %t, error %v; want nothing sent and an error naming the value and where to fix it", called, err)
+	}
+	if called, value, err := read(); !called || value != "on" || err != nil {
+		t.Errorf("the read after a refused session should run on a new connection with the default on: called %t, default_transaction_read_only %q, error %v", called, value, err)
+	}
+}
+
+func isReadOnlyDefaultRefusal(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "default_transaction_read_only off") && strings.Contains(err.Error(), "options of DATABASE_URI or PGOPTIONS") && strings.Contains(err.Error(), "another client")
+}
+
+func pretendTheReadOnlyDefaultIsOn(t *testing.T) {
+	t.Helper()
+	sessionTemplate = Query(strings.Replace(string(sessionQuery), "pg_catalog.current_setting('default_transaction_read_only')", "'on'", 1))
+	if sessionTemplate == sessionQuery {
+		t.Fatal("the session query has no default_transaction_read_only column to replace")
+	}
+	t.Cleanup(func() { sessionTemplate = sessionQuery })
+}
+
 func gatewayURLWith(t *testing.T, key, value string) string {
 	t.Helper()
 	u, err := url.Parse(testenv.GatewayURL())
@@ -380,6 +446,7 @@ func TestReadTransactionRejectsWritesWithoutStartupOption(t *testing.T) {
 	defer setup.Close(context.Background())
 	testenv.Exec(t, setup, fmt.Sprintf("CREATE TABLE %s.t (a int)", schema))
 	d := singleSessionDB(t, testenv.GatewayURL(), false)
+	pretendTheReadOnlyDefaultIsOn(t)
 	_, err := d.Read(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
 		return drain(ctx, tx, Query(fmt.Sprintf("INSERT INTO %s.t VALUES (1)", schema)))
 	})

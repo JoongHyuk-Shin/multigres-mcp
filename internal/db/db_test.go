@@ -26,26 +26,41 @@ func TestURLCannotChangeTheProtocol(t *testing.T) {
 
 func TestURLCannotChangeTheSettingsTheServerConnectsWith(t *testing.T) {
 	ours := map[string]string{"client_encoding": "UTF8", "standard_conforming_strings": "on", "application_name": ApplicationName}
-	for _, query := range []string{
-		"client_encoding=SJIS&standard_conforming_strings=off&application_name=other",
-		"Client_Encoding=SJIS&STANDARD_CONFORMING_STRINGS=off&Application_Name=other",
+	for _, c := range []struct{ query, readOnlyName string }{
+		{"client_encoding=SJIS&standard_conforming_strings=off&application_name=other&default_transaction_read_only=off", "default_transaction_read_only"},
+		{"Client_Encoding=SJIS&STANDARD_CONFORMING_STRINGS=off&Application_Name=other&Default_Transaction_Read_Only=off", "Default_Transaction_Read_Only"},
 	} {
-		d, err := Open(Options{URL: "postgres://u:p@gateway:15432/db?" + query, Writable: true})
+		d, err := Open(Options{URL: "postgres://u:p@gateway:15432/db?" + c.query, Writable: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for pool, cfg := range map[string]*pgxpool.Config{"read": d.read.Config(), "write": d.write.Config(), "cancel": d.canceler.pool.Config()} {
-			for key, value := range cfg.ConnConfig.RuntimeParams {
+			params := cfg.ConnConfig.RuntimeParams
+			for key, value := range params {
 				for name, want := range ours {
 					if strings.EqualFold(key, name) && (key != name || value != want) {
-						t.Errorf("%s, %s pool: the connection sends %s=%s", query, pool, key, value)
+						t.Errorf("%s, %s pool: the connection sends %s=%s", c.query, pool, key, value)
 					}
 				}
 			}
 			for name, want := range ours {
-				if got := cfg.ConnConfig.RuntimeParams[name]; got != want {
-					t.Errorf("%s, %s pool: %s is %q, want %q", query, pool, name, got, want)
+				if got := params[name]; got != want {
+					t.Errorf("%s, %s pool: %s is %q, want %q", c.query, pool, name, got, want)
 				}
+			}
+			if pool == "write" {
+				if got := params[c.readOnlyName]; got != "off" {
+					t.Errorf("%s, write pool: %s is %q, want the URL's off, since the server does not set it for writes", c.query, c.readOnlyName, got)
+				}
+				continue
+			}
+			for key, value := range params {
+				if strings.EqualFold(key, "default_transaction_read_only") {
+					t.Errorf("%s, %s pool: the connection sends %s=%s next to its own -c default_transaction_read_only=on", c.query, pool, key, value)
+				}
+			}
+			if !strings.HasSuffix(params["options"], readOnlyOption) {
+				t.Errorf("%s, %s pool: options is %q, want it to end with %q", c.query, pool, params["options"], readOnlyOption)
 			}
 		}
 		d.Close()

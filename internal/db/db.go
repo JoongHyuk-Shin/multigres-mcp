@@ -19,7 +19,8 @@ const (
 	cleanupTimeout  = 5 * time.Second
 	openTimeout     = 10 * time.Second
 	clientMargin    = time.Second
-	readOnlyOption  = "-c default_transaction_read_only=on"
+	readOnlyDefault = "default_transaction_read_only"
+	readOnlyOption  = "-c " + readOnlyDefault + "=on"
 	readPoolSize    = 4
 	writePoolSize   = 2
 
@@ -175,6 +176,7 @@ func connConfig(url string, readOnly bool, handler handlerBuilder) (*pgx.ConnCon
 	setStartupParameter(cfg.RuntimeParams, "client_encoding", clientEncoding)
 	setStartupParameter(cfg.RuntimeParams, "standard_conforming_strings", conformingStrings)
 	if readOnly {
+		deleteStartupParameter(cfg.RuntimeParams, readOnlyDefault)
 		cfg.RuntimeParams["options"] = strings.TrimSpace(cfg.RuntimeParams["options"] + " " + readOnlyOption)
 	}
 	if handler != nil {
@@ -184,12 +186,16 @@ func connConfig(url string, readOnly bool, handler handlerBuilder) (*pgx.ConnCon
 }
 
 func setStartupParameter(params map[string]string, name, value string) {
+	deleteStartupParameter(params, name)
+	params[name] = value
+}
+
+func deleteStartupParameter(params map[string]string, name string) {
 	for key := range params {
 		if strings.EqualFold(key, name) {
 			delete(params, key)
 		}
 	}
-	params[name] = value
 }
 
 func redactURLError(err error) error {
