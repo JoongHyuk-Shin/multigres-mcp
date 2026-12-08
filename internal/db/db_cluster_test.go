@@ -303,15 +303,33 @@ func TestAReadSessionWithoutTheReadOnlyDefaultIsSentNothing(t *testing.T) {
 	if called, value, err := read(); !called || value != "on" || err != nil {
 		t.Errorf("the read after a refused session should run on a new connection with the default on: called %t, default_transaction_read_only %q, error %v", called, value, err)
 	}
+	pretendTheReadOnlyDefaultIs(t, "off")
+	port := testenv.NodePorts()[0]
+	called = false
+	err := ReadNode(context.Background(), testenv.GatewayURL(), testenv.NodeHost(), port, plan, func(ctx context.Context, tx *Tx) error {
+		called = true
+		return nil
+	})
+	if called || !isReadOnlyDefaultRefusal(err) {
+		t.Errorf("direct read of node %d in a session that reads the default as off: called %t, error %v; want nothing sent and an error naming the value and where to fix it", port, called, err)
+	}
 }
 
 func isReadOnlyDefaultRefusal(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "default_transaction_read_only off") && strings.Contains(err.Error(), "options of DATABASE_URI or PGOPTIONS") && strings.Contains(err.Error(), "another client")
+	if err == nil {
+		return false
+	}
+	for _, part := range []string{"default_transaction_read_only off", "options of DATABASE_URI or PGOPTIONS", "another client", "write its name in lower case", "try again or restart the Multigres cluster"} {
+		if !strings.Contains(err.Error(), part) {
+			return false
+		}
+	}
+	return true
 }
 
-func pretendTheReadOnlyDefaultIsOn(t *testing.T) {
+func pretendTheReadOnlyDefaultIs(t *testing.T, value string) {
 	t.Helper()
-	sessionTemplate = Query(strings.Replace(string(sessionQuery), "pg_catalog.current_setting('default_transaction_read_only')", "'on'", 1))
+	sessionTemplate = Query(strings.Replace(string(sessionQuery), "pg_catalog.current_setting('default_transaction_read_only')", "'"+value+"'", 1))
 	if sessionTemplate == sessionQuery {
 		t.Fatal("the session query has no default_transaction_read_only column to replace")
 	}
@@ -446,7 +464,7 @@ func TestReadTransactionRejectsWritesWithoutStartupOption(t *testing.T) {
 	defer setup.Close(context.Background())
 	testenv.Exec(t, setup, fmt.Sprintf("CREATE TABLE %s.t (a int)", schema))
 	d := singleSessionDB(t, testenv.GatewayURL(), false)
-	pretendTheReadOnlyDefaultIsOn(t)
+	pretendTheReadOnlyDefaultIs(t, "on")
 	_, err := d.Read(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
 		return drain(ctx, tx, Query(fmt.Sprintf("INSERT INTO %s.t VALUES (1)", schema)))
 	})

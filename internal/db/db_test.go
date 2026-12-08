@@ -26,9 +26,9 @@ func TestURLCannotChangeTheProtocol(t *testing.T) {
 
 func TestURLCannotChangeTheSettingsTheServerConnectsWith(t *testing.T) {
 	ours := map[string]string{"client_encoding": "UTF8", "standard_conforming_strings": "on", "application_name": ApplicationName}
-	for _, c := range []struct{ query, readOnlyName string }{
-		{"client_encoding=SJIS&standard_conforming_strings=off&application_name=other&default_transaction_read_only=off", "default_transaction_read_only"},
-		{"Client_Encoding=SJIS&STANDARD_CONFORMING_STRINGS=off&Application_Name=other&Default_Transaction_Read_Only=off", "Default_Transaction_Read_Only"},
+	for _, c := range []struct{ query, readOnlyName, options string }{
+		{"client_encoding=SJIS&standard_conforming_strings=off&application_name=other&default_transaction_read_only=off&options=-c%20default_transaction_read_only%3Doff", "default_transaction_read_only", "-c default_transaction_read_only=off"},
+		{"Client_Encoding=SJIS&STANDARD_CONFORMING_STRINGS=off&Application_Name=other&Default_Transaction_Read_Only=off&options=-c%20Default_Transaction_Read_Only%3Doff", "Default_Transaction_Read_Only", "-c Default_Transaction_Read_Only=off"},
 	} {
 		d, err := Open(Options{URL: "postgres://u:p@gateway:15432/db?" + c.query, Writable: true})
 		if err != nil {
@@ -59,8 +59,8 @@ func TestURLCannotChangeTheSettingsTheServerConnectsWith(t *testing.T) {
 					t.Errorf("%s, %s pool: the connection sends %s=%s next to its own -c default_transaction_read_only=on", c.query, pool, key, value)
 				}
 			}
-			if !strings.HasSuffix(params["options"], readOnlyOption) {
-				t.Errorf("%s, %s pool: options is %q, want it to end with %q", c.query, pool, params["options"], readOnlyOption)
+			if want := c.options + " " + readOnlyOption; params["options"] != want {
+				t.Errorf("%s, %s pool: options is %q, want the URL's options followed by ours, %q", c.query, pool, params["options"], want)
 			}
 		}
 		d.Close()
