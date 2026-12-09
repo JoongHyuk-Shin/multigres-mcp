@@ -443,13 +443,12 @@ func open(ctx context.Context, conn *pgx.Conn, begin control, plan Plan) (*Tx, e
 	if err := conn.QueryRow(ctx, string(sessionTemplate)).Scan(&tx.session.pid, &tx.session.start, &schema, &dataDirectory, &tx.sessionTimeout, &encoding, &conforming, &tx.serverEncoding, &readOnly); err != nil {
 		return nil, err
 	}
-	if err := checkStatementReading(encoding, conforming); err != nil {
-		return nil, err
+	refusal := checkStatementReading(encoding, conforming)
+	if refusal == nil && begin == beginReadOnly {
+		refusal = checkReadOnlyDefault(readOnly)
 	}
-	if begin == beginReadOnly {
-		if err := checkReadOnlyDefault(readOnly); err != nil {
-			return nil, err
-		}
+	if refusal != nil {
+		return nil, tx.endRefusedSession(ctx, refusal)
 	}
 	watchSession(conn, tx.session)
 	if _, err := conn.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", plan.Timeout.Milliseconds())); err != nil {
@@ -476,14 +475,21 @@ func checkStatementReading(encoding, conforming string) error {
 	if encoding == clientEncoding && conforming == conformingStrings {
 		return nil
 	}
-	return fmt.Errorf("this session has client_encoding %s and standard_conforming_strings %s, so nothing was sent: this server checks a statement as PostgreSQL reads it with client_encoding %s and standard_conforming_strings %s and connects with those values, but the Multigres gateway applies -c settings from the options of DATABASE_URI or PGOPTIONS over them, and a session can change them after connecting; remove these settings from those options", encoding, conforming, clientEncoding, conformingStrings)
+	return fmt.Errorf("this session has client_encoding %s and standard_conforming_strings %s, so nothing was sent: this server checks a statement as PostgreSQL reads it with client_encoding %s and standard_conforming_strings %s and connects with those values, but a session can have others, from -c settings in the options of DATABASE_URI or PGOPTIONS, which the Multigres gateway applies over the connection's own, from a function or trigger that changed them with set_config in an earlier write, which keeps them for the rest of the session, or, through the Multigres gateway, from a pooled server connection on which another client set them; remove these settings from those options if they have them", encoding, conforming, clientEncoding, conformingStrings)
 }
 
 func checkReadOnlyDefault(value string) error {
 	if value == "on" {
 		return nil
 	}
-	return fmt.Errorf("this session has %s %s, so nothing was sent: read-only sessions connect with %s so that a statement run after its transaction has ended is still read-only, but the Multigres gateway can give a session another value, either from a -c %s in the options of DATABASE_URI or PGOPTIONS whose name is not written in lower case, or from a pooled server connection on which another client set it; remove that setting from those options or write its name in lower case, and if they do not have it, try again or restart the Multigres cluster", readOnlyDefault, value, readOnlyOption, readOnlyDefault)
+	return fmt.Errorf("this session has %s %s, so nothing was sent: read-only sessions connect with %s so that a statement run after its transaction has ended is still read-only, but the Multigres gateway can give a session another value, either from a -c %s in the options of DATABASE_URI or PGOPTIONS whose name is not written in lower case, or from a pooled server connection on which another client set it; remove that setting from those options or write its name in lower case if they have it", readOnlyDefault, value, readOnlyOption, readOnlyDefault)
+}
+
+func (t *Tx) endRefusedSession(ctx context.Context, refusal error) error {
+	if err := t.terminateSession(ctx); err != nil {
+		return fmt.Errorf("%w; the server could not end this Postgres session (pid %d), so the next call may be given it again: %w", refusal, t.session.pid, err)
+	}
+	return fmt.Errorf("%w; the server ended this Postgres session (pid %d), so the next call starts on another one", refusal, t.session.pid)
 }
 
 func (t *Tx) cleanup(ctx context.Context, report *Report) error {

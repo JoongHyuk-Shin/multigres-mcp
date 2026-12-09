@@ -413,7 +413,6 @@ func forward(conn net.Conn, address string) {
 func TestBusyPoolCallEndsAtTheOpenDeadline(t *testing.T) {
 	h := newHarness(t, clusterConfig(config.Restricted))
 	release := make(chan struct{})
-	time.AfterFunc(15*time.Second, func() { close(release) })
 	holding := make(chan struct{}, gatewayReadPool)
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -429,6 +428,7 @@ func TestBusyPoolCallEndsAtTheOpenDeadline(t *testing.T) {
 	for range gatewayReadPool {
 		<-holding
 	}
+	time.AfterFunc(15*time.Second, func() { close(release) })
 	started := time.Now()
 	text, isError := h.call("list_schemas", noInput{})
 	if took := time.Since(started); !isError || took > 15*time.Second {

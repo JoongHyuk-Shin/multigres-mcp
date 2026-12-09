@@ -219,8 +219,8 @@ func TestASessionThatSplitsStatementsDifferentlyIsSentNothing(t *testing.T) {
 				called = true
 				return nil
 			})
-			if called || err == nil || !strings.Contains(err.Error(), c.setting+" "+c.value) || !strings.Contains(err.Error(), "options of DATABASE_URI or PGOPTIONS") {
-				t.Errorf("%s with -c %s=%s in options: called %t, error %v; want nothing sent and an error naming the value and where to remove it", mode, c.setting, c.value, called, err)
+			if called || !namesAll(err, c.setting+" "+c.value, "options of DATABASE_URI or PGOPTIONS", sessionEnded, nextSession) {
+				t.Errorf("%s with -c %s=%s in options: called %t, error %v; want nothing sent and an error naming the value, where to remove it and that the session was ended", mode, c.setting, c.value, called, err)
 			}
 		}
 	}
@@ -315,11 +315,104 @@ func TestAReadSessionWithoutTheReadOnlyDefaultIsSentNothing(t *testing.T) {
 	}
 }
 
+const refusedRole = "mcp_refused"
+
+func TestARefusedSessionIsEndedSoTheNextCallGetsAnother(t *testing.T) {
+	schema := testenv.Schema(t, "refused")
+	setup := testenv.Connect(t, testenv.NodeURL(testenv.PrimaryPort(t)))
+	defer setup.Close(context.Background())
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s' IN ROLE pg_read_all_data; EXCEPTION WHEN duplicate_object THEN NULL; END $$", refusedRole))
+	testenv.Exec(t, setup, "SELECT pg_catalog.pg_terminate_backend(pid, 3000) FROM pg_catalog.pg_stat_activity WHERE usename = $1", refusedRole)
+	for _, setting := range []string{"standard_conforming_strings", "default_transaction_read_only"} {
+		testenv.Exec(t, setup, fmt.Sprintf("CREATE FUNCTION %s.%s_off() RETURNS text LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.set_config('%s', 'off', false); RETURN 'off'; END $$", schema, setting, setting))
+	}
+	gateway, err := url.Parse(testenv.GatewayURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway.User = url.UserPassword(refusedRole, refusedRole)
+	plan := Plan{Timeout: 5 * time.Second}
+	d, err := Open(Options{URL: gateway.String(), Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	var polluted int
+	if _, err := d.Write(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		var off string
+		return tx.QueryRow(ctx, Query("SELECT "+schema+".standard_conforming_strings_off(), pg_catalog.pg_backend_pid()")).Scan(&off, &polluted)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	_, err = d.Write(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		called = true
+		return nil
+	})
+	if called || !namesAll(err, "standard_conforming_strings off", "options of DATABASE_URI or PGOPTIONS", "function or trigger", "another client", "remove these settings from those options if they have them", fmt.Sprintf("%s%d)", sessionEnded, polluted), nextSession) {
+		t.Errorf("write after a write's function turned standard_conforming_strings off in session %d: called %t, error %v; want nothing sent and an error naming the value, where it can come from, that the fix applies only if those options have it, and that session %d was ended", polluted, called, err, polluted)
+	}
+	var conforming string
+	if _, err := d.Write(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		return tx.QueryRow(ctx, "SELECT pg_catalog.current_setting('standard_conforming_strings')").Scan(&conforming)
+	}); err != nil || conforming != "on" {
+		t.Errorf("the write after the refused session should get another session with standard_conforming_strings on: %q, %v", conforming, err)
+	}
+	cfg, err := connConfig(gateway.String(), true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := pgx.ConnectConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{"BEGIN", "SELECT " + schema + ".default_transaction_read_only_off()", "COMMIT"} {
+		if _, err := other.Exec(context.Background(), statement); err != nil {
+			t.Fatalf("another client with this server's read settings, %s: %v", statement, err)
+		}
+	}
+	other.Close(context.Background())
+	called = false
+	_, err = d.Read(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		called = true
+		return nil
+	})
+	if called || !isReadOnlyDefaultRefusal(err) {
+		t.Errorf("read after another client's function turned default_transaction_read_only off on a pooled connection: called %t, error %v; want nothing sent and an error naming the value, where it can come from and that the session was ended", called, err)
+	}
+	var value string
+	if _, err := d.Read(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		return tx.QueryRow(ctx, readOnlyDefaultQuery).Scan(&value)
+	}); err != nil || value != "on" {
+		t.Errorf("the read after the refused session should get another session with default_transaction_read_only on: %q, %v", value, err)
+	}
+	endSessionQuery = "SELECT false FROM pg_catalog.pg_stat_activity a WHERE a.pid = $1 AND a.backend_start = $2"
+	t.Cleanup(func() { endSessionQuery = terminateQuery })
+	pretendTheReadOnlyDefaultIs(t, "off")
+	called = false
+	_, err = d.Read(context.Background(), plan, func(ctx context.Context, tx *Tx) error {
+		called = true
+		return nil
+	})
+	if called || !namesAll(err, "default_transaction_read_only off", "could not end this Postgres session (pid ", "so the next call may be given it again", "did not end") || strings.Contains(err.Error(), sessionEnded) {
+		t.Errorf("refused read whose session could not be ended: called %t, error %v; want the error to say that the session could not be ended and why", called, err)
+	}
+}
+
+const (
+	sessionEnded = "the server ended this Postgres session (pid "
+	nextSession  = "so the next call starts on another one"
+)
+
 func isReadOnlyDefaultRefusal(err error) bool {
+	return namesAll(err, "default_transaction_read_only off", "options of DATABASE_URI or PGOPTIONS", "another client", "write its name in lower case if they have it", sessionEnded, nextSession)
+}
+
+func namesAll(err error, parts ...string) bool {
 	if err == nil {
 		return false
 	}
-	for _, part := range []string{"default_transaction_read_only off", "options of DATABASE_URI or PGOPTIONS", "another client", "write its name in lower case", "try again or restart the Multigres cluster"} {
+	for _, part := range parts {
 		if !strings.Contains(err.Error(), part) {
 			return false
 		}
