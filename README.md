@@ -10,7 +10,7 @@ An MCP server for [Multigres](https://github.com/multigres/multigres) clusters. 
 
 The server is read-only by default. Write tools are registered only in the unrestricted mode.
 
-It has been tested against a local Multigres Docker cluster built from commit `5fa0f2955ede` (2026-11-10, PostgreSQL 17.7, two cells) on Linux with Docker Engine. Other setups have not been tested.
+It has been tested against a local Multigres Docker cluster built from commit `5fa0f2955ede` (2026-11-10, PostgreSQL 17.7 and 17.12, two cells) on Linux with Docker Engine. Other setups have not been tested.
 
 ## Install
 
@@ -157,10 +157,16 @@ git checkout 5fa0f2955ede
 MULTIGRES_PG_EXTRA_CONF="shared_preload_libraries = 'pg_stat_statements'" docker compose up -d --build
 ```
 
-Wait until `docker compose ps` shows the container as healthy, then install `hypopg` and create both extensions:
+Wait until `docker compose ps` shows the container as healthy, then install `hypopg` and restart the container:
 
 ```sh
 docker compose exec -u root multigres sh -c 'apt-get update -q && apt-get install -y -q --no-install-recommends postgresql-17-hypopg'
+docker compose restart multigres
+```
+
+The restart is needed because installing `hypopg` can also upgrade the image's Postgres packages. Servers that were already running stay on the old version, and their new sessions fail to load PL/pgSQL (`undefined symbol`), which some tests use. When the container is healthy again, create both extensions:
+
+```sh
 docker compose exec -e PGPASSWORD=postgres multigres psql -h localhost -p 15432 -U postgres -d postgres -c 'CREATE EXTENSION pg_stat_statements' -c 'CREATE EXTENSION hypopg'
 ```
 
