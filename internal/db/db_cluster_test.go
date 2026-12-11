@@ -752,6 +752,47 @@ func TestWriteIsNotCommittedWhenCleanupFails(t *testing.T) {
 	}
 }
 
+func TestWriteIsNotCommittedWhenTheHypopgCountFails(t *testing.T) {
+	schema := testenv.Schema(t, "settlecount")
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	testenv.Exec(t, setup, fmt.Sprintf("CREATE TABLE %s.t (a int)", schema))
+	d := gatewayDB(t)
+	countTemplate = "SELECT (SELECT pg_catalog.count(*) FROM %[1]s.hypopg()), 1/0"
+	defer func() { countTemplate = hypopgCountTemplate }()
+	report, err := d.Write(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
+		return drain(ctx, tx, Query(fmt.Sprintf("INSERT INTO %s.t VALUES (1)", schema)))
+	})
+	if err == nil || !strings.Contains(err.Error(), "not committed") || !report.SessionTerminated {
+		t.Fatalf("a write whose hypopg count failed returned %v, report %+v; want it not committed and its session ended", err, report)
+	}
+	if rows := testenv.Count(t, setup, fmt.Sprintf("SELECT count(*) FROM %s.t", schema)); rows != 0 {
+		t.Fatalf("%d rows were committed", rows)
+	}
+}
+
+func TestWriteIsNotCommittedWhenHypopgStateRemainsAfterReset(t *testing.T) {
+	schema := testenv.Schema(t, "settleleft")
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	testenv.Exec(t, setup, fmt.Sprintf("CREATE TABLE %s.t (a int PRIMARY KEY)", schema))
+	d := gatewayDB(t)
+	endResetTemplate = "SELECT %[1]s.hypopg_reset()"
+	defer func() { endResetTemplate = hypopgResetTemplate }()
+	report, err := d.Write(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
+		if err := drain(ctx, tx, Query(fmt.Sprintf("INSERT INTO %s.t VALUES (1)", schema))); err != nil {
+			return err
+		}
+		return drain(ctx, tx, Query(tx.hypopg(Query(fmt.Sprintf("SELECT %%[1]s.hypopg_hide_index('%s.t_pkey'::regclass)", schema)))))
+	})
+	if err == nil || !strings.Contains(err.Error(), "not committed: hypopg still reports 0 hypothetical and 1 hidden indexes after reset") || !report.SessionTerminated {
+		t.Fatalf("a write that left a hidden index after reset returned %v, report %+v; want it not committed and its session ended", err, report)
+	}
+	if rows := testenv.Count(t, setup, fmt.Sprintf("SELECT count(*) FROM %s.t", schema)); rows != 0 {
+		t.Fatalf("%d rows were committed", rows)
+	}
+}
+
 func TestSessionIsEndedAfterCleanupUsesItsWholeDeadline(t *testing.T) {
 	d := gatewayDB(t)
 	endResetTemplate = "SELECT %[1]s.hypopg_reset(), pg_catalog.pg_sleep(8)"

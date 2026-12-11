@@ -23,6 +23,7 @@ var allowedFailures = map[string]struct{ file, functions string }{
 	"logSizeQuery":         {"tools/cluster.go", "pg_stat_file on a direct node connection"},
 	"logReadQuery":         {"tools/cluster.go", "pg_read_binary_file on a direct node connection"},
 	"replicationLagQuery":  {"diag/queries.go", "pg_last_wal_receive_lsn, pg_last_wal_replay_lsn, pg_last_xact_replay_timestamp"},
+	"hypopgCountTemplate":  {"db/tx.go", "hypopg and hypopg_hidden_indexes"},
 	"hypopgResetTemplate":  {"db/tx.go", "hypopg_reset and hypopg_unhide_all_indexes"},
 	"hypopgCreateTemplate": {"db/tx.go", "hypopg_create_index"},
 	"hypopgSizeTemplate":   {"db/tx.go", "hypopg_relation_size"},

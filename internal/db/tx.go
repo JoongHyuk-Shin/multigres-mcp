@@ -72,7 +72,7 @@ UNION ALL SELECT prsnamespace FROM pg_catalog.pg_ts_parser
 UNION ALL SELECT tmplnamespace FROM pg_catalog.pg_ts_template
 UNION ALL SELECT typnamespace FROM pg_catalog.pg_type) objects
 WHERE namespace = pg_catalog.pg_my_temp_schema() AND namespace <> 0`
-	hypopgCountTemplate  Query = "SELECT (SELECT pg_catalog.count(*) FROM %[1]s.hypopg_list_indexes), (SELECT pg_catalog.count(*) FROM %[1]s.hypopg_hidden_indexes)"
+	hypopgCountTemplate  Query = "SELECT (SELECT pg_catalog.count(*) FROM %[1]s.hypopg()), (SELECT pg_catalog.count(*) FROM %[1]s.hypopg_hidden_indexes())"
 	hypopgResetTemplate  Query = "SELECT %[1]s.hypopg_reset(), %[1]s.hypopg_unhide_all_indexes()"
 	hypopgCreateTemplate Query = "SELECT indexrelid, indexname FROM %[1]s.hypopg_create_index($1)"
 	hypopgSizeTemplate   Query = "SELECT %[1]s.hypopg_relation_size($1)"
@@ -90,6 +90,7 @@ ORDER BY 1, 2`
 
 var (
 	sessionTemplate  = sessionQuery
+	countTemplate    = hypopgCountTemplate
 	endResetTemplate = hypopgResetTemplate
 	createTemplate   = hypopgCreateTemplate
 	sizeTemplate     = hypopgSizeTemplate
@@ -536,7 +537,7 @@ func (t *Tx) cleanup(ctx context.Context, report *Report) error {
 
 func (t *Tx) countHypopg(ctx context.Context) (int64, int64, error) {
 	var indexes, hidden int64
-	err := t.conn.QueryRow(ctx, t.hypopg(hypopgCountTemplate)).Scan(&indexes, &hidden)
+	err := t.conn.QueryRow(ctx, t.hypopg(countTemplate)).Scan(&indexes, &hidden)
 	return indexes, hidden, err
 }
 

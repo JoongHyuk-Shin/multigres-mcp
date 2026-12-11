@@ -423,6 +423,58 @@ CREATE VIEW %[1]s.hide_view AS SELECT %[1]s.hide()`, schema))
 	}
 }
 
+const noViewRole = "mcp_hypopg_noview"
+
+func TestARoleThatCannotReadTheHypopgViewsCommitsAndKeepsItsSession(t *testing.T) {
+	schema := ordersSchema(t, "noview")
+	setup := gateway(t)
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s'; EXCEPTION WHEN duplicate_object THEN NULL; END $$", noViewRole))
+	testenv.Exec(t, primary(t), "SELECT pg_catalog.pg_terminate_backend(pid, 3000) FROM pg_catalog.pg_stat_activity WHERE usename = $1", noViewRole)
+	readable := testenv.Count(t, setup, `SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_extension e ON e.extnamespace = c.relnamespace
+WHERE e.extname = 'hypopg' AND c.relname IN ('hypopg_list_indexes', 'hypopg_hidden_indexes') AND pg_catalog.has_table_privilege($1, c.oid, 'SELECT')`, noViewRole)
+	if readable != 0 {
+		t.Fatalf("%s can read %d of the hypopg views, so this test does not reach a role that cannot", noViewRole, readable)
+	}
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE FUNCTION %[1]s.mk() RETURNS oid LANGUAGE sql AS $$ SELECT indexrelid FROM public.hypopg_create_index('CREATE INDEX ON %[1]s.orders (customer_id)') $$;
+CREATE FUNCTION %[1]s.hide() RETURNS bool LANGUAGE sql AS $$ SELECT public.hypopg_hide_index('%[1]s.orders_pkey'::regclass) $$;
+CREATE VIEW %[1]s.mk_view AS SELECT %[1]s.mk();
+CREATE VIEW %[1]s.hide_view AS SELECT %[1]s.hide();
+GRANT USAGE ON SCHEMA %[1]s TO %[2]s;
+GRANT SELECT, INSERT ON %[1]s.orders TO %[2]s;
+GRANT SELECT ON %[1]s.mk_view, %[1]s.hide_view TO %[2]s`, schema, noViewRole))
+	cfg := clusterConfig(config.Unrestricted)
+	cfg.DatabaseURL = gatewayURLAs(noViewRole, noViewRole, 15432)
+	h := newHarness(t, cfg)
+	const sessionEnded = "cleanup could not be confirmed"
+
+	text := h.mustCall("execute_write_sql", sqlInput{SQL: fmt.Sprintf("INSERT INTO %s.orders VALUES (-1, -1, 0, 'noview')", schema)})
+	if !committedLine.MatchString(text) || strings.Contains(text, sessionEnded) {
+		t.Fatalf("a write by a role that cannot read the hypopg views was not committed on a kept session:\n%s", text)
+	}
+	if rows := testenv.Count(t, setup, fmt.Sprintf("SELECT count(*) FROM %s.orders WHERE id = -1", schema)); rows != 1 {
+		t.Fatalf("%d rows were committed", rows)
+	}
+	notes := map[string]string{
+		"mk_view":   "note: hypopg cleanup: removed 1 hypothetical indexes and restored 0 hidden indexes",
+		"hide_view": "note: hypopg cleanup: removed 0 hypothetical indexes and restored 1 hidden indexes",
+	}
+	for view, note := range notes {
+		text := h.mustCall("execute_sql", sqlInput{SQL: fmt.Sprintf("SELECT * FROM %s.%s", schema, view)})
+		mustContain(t, text, note)
+		if strings.Contains(text, sessionEnded) {
+			t.Fatalf("reading %s ended the session of a role that cannot read the hypopg views:\n%s", view, text)
+		}
+	}
+	explained := h.mustCall("explain_query", explainInput{
+		SQL:                 fmt.Sprintf("SELECT * FROM %s.orders WHERE customer_id = 5", schema),
+		HypotheticalIndexes: []hypotheticalIndex{{Table: schema + ".orders", Columns: []string{"customer_id"}}},
+	})
+	if !hypotheticalName.MatchString(explained) || strings.Contains(explained, sessionEnded) {
+		t.Fatalf("a plan with a hypothetical index for a role that cannot read the hypopg views did not use it on a kept session:\n%s", explained)
+	}
+	mustContain(t, explained, cleanEnd)
+}
+
 func TestExplainQueryDoesNotWaitOnLocks(t *testing.T) {
 	schema := ordersSchema(t, "lockwait")
 	h := newHarness(t, clusterConfig(config.Restricted))
