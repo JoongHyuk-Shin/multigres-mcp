@@ -793,6 +793,34 @@ func TestWriteIsNotCommittedWhenHypopgStateRemainsAfterReset(t *testing.T) {
 	}
 }
 
+func TestWriteIsNotCommittedWhenTheHypopgRecountFails(t *testing.T) {
+	schema := testenv.Schema(t, "settlerecount")
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	testenv.Exec(t, setup, fmt.Sprintf("CREATE TABLE %s.t (a int)", schema))
+	d := gatewayDB(t)
+	endResetTemplate = "SELECT %[1]s.hypopg_reset(), %[1]s.hypopg_unhide_all_indexes(), pg_catalog.set_config('multigres_mcp_test.reset', '1', true)"
+	countTemplate = "SELECT (SELECT pg_catalog.count(*) FROM %[1]s.hypopg()), (SELECT pg_catalog.count(*) FROM %[1]s.hypopg_hidden_indexes()) / (1 - COALESCE(NULLIF(pg_catalog.current_setting('multigres_mcp_test.reset', true), ''), '0')::int)"
+	defer func() { endResetTemplate, countTemplate = hypopgResetTemplate, hypopgCountTemplate }()
+	report, err := d.Write(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
+		if err := drain(ctx, tx, Query(fmt.Sprintf("INSERT INTO %s.t VALUES (1)", schema))); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, Query(tx.hypopg(hypopgCreateTemplate)), fmt.Sprintf("CREATE INDEX ON %s.t (a)", schema))
+		if err != nil {
+			return err
+		}
+		rows.Close()
+		return rows.Err()
+	})
+	if err == nil || !strings.Contains(err.Error(), "not committed") || !strings.Contains(err.Error(), "SQLSTATE 22012") || report.HypotheticalFound != 1 || report.HypopgRecounted || !report.SessionTerminated {
+		t.Fatalf("a write whose hypopg count after reset failed returned %v, report %+v; want it not committed and its session ended", err, report)
+	}
+	if rows := testenv.Count(t, setup, fmt.Sprintf("SELECT count(*) FROM %s.t", schema)); rows != 0 {
+		t.Fatalf("%d rows were committed", rows)
+	}
+}
+
 func TestSessionIsEndedAfterCleanupUsesItsWholeDeadline(t *testing.T) {
 	d := gatewayDB(t)
 	endResetTemplate = "SELECT %[1]s.hypopg_reset(), pg_catalog.pg_sleep(8)"
