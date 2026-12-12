@@ -47,6 +47,10 @@ func gatewayURLAs(user, password string, port int) string {
 	return (&url.URL{Scheme: "postgres", User: url.UserPassword(user, password), Host: fmt.Sprintf("localhost:%d", port), Path: "/postgres"}).String()
 }
 
+func nodeURLAs(user, password string, port int) string {
+	return (&url.URL{Scheme: "postgres", User: url.UserPassword(user, password), Host: fmt.Sprintf("%s:%d", testenv.NodeHost(), port), Path: "/postgres"}).String()
+}
+
 func replicaName(t *testing.T) string {
 	t.Helper()
 	for _, pooler := range poolerList(t) {

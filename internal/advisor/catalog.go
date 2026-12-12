@@ -67,24 +67,51 @@ type column struct {
 	avgWidth *int32
 }
 
-func Workload(ctx context.Context, tx *db.Tx, schema string) ([]Query, error) {
+type Workload struct {
+	Queries  []Query
+	Weight   float64
+	Hidden   LeftOut
+	Textless LeftOut
+}
+
+type LeftOut struct {
+	Queries int
+	Weight  float64
+}
+
+func ReadWorkload(ctx context.Context, tx *db.Tx, schema string) (*Workload, error) {
 	template := db.Query(fmt.Sprintf(string(workloadTemplate), pgx.Identifier{schema}.Sanitize()))
 	rows, err := tx.Query(ctx, template, workloadCalls, workloadMeanMs, workloadQueries)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var queries []Query
+	workload := &Workload{}
 	for rows.Next() {
-		var text string
-		var queryID, calls int64
+		var text *string
+		var queryID *int64
+		var calls int64
 		var mean float64
 		if err := rows.Scan(&text, &queryID, &calls, &mean); err != nil {
 			return nil, err
 		}
-		queries = append(queries, Query{Text: text, Weight: float64(calls) * mean, QueryID: queryID})
+		weight := float64(calls) * mean
+		workload.Weight += weight
+		switch {
+		case queryID == nil:
+			workload.Hidden.add(weight)
+		case text == nil:
+			workload.Textless.add(weight)
+		default:
+			workload.Queries = append(workload.Queries, Query{Text: *text, Weight: weight, QueryID: *queryID})
+		}
 	}
-	return queries, rows.Err()
+	return workload, rows.Err()
+}
+
+func (l *LeftOut) add(weight float64) {
+	l.Queries++
+	l.Weight += weight
 }
 
 func resolve(ctx context.Context, tx *db.Tx, rels []relation) (map[relation]table, error) {

@@ -352,13 +352,22 @@ func workloadQueries(ctx context.Context, tx *db.Tx, out *output, given []string
 	if schema == "" {
 		return nil, diag.ErrNoStatements
 	}
-	queries, err := advisor.Workload(ctx, tx, schema)
+	workload, err := advisor.ReadWorkload(ctx, tx, schema)
 	if err != nil {
 		return nil, err
 	}
-	out.Line("workload: %d queries of this database from pg_stat_statements (at least 50 calls and 5 ms mean, most total time first, up to 100; postgres-mcp defaults), weight = calls x mean ms", len(queries))
+	out.Line("workload: %d queries of this database from pg_stat_statements (at least 50 calls and 5 ms mean, most total time first, up to 100; postgres-mcp defaults), weight = calls x mean ms", len(workload.Queries)+workload.Hidden.Queries+workload.Textless.Queries)
+	writeLeftOut(out, workload, workload.Hidden, "other roles ran them, and pg_stat_statements shows the text and queryid of other roles' queries only to superusers and roles with the privileges of pg_read_all_stats")
+	writeLeftOut(out, workload, workload.Textless, "pg_stat_statements has no text for them, which happens after it discards its query texts or when it cannot read them from its query text file")
 	diag.FullTextGuide(out, advisorPreview, schema)
-	return queries, nil
+	return workload.Queries, nil
+}
+
+func writeLeftOut(out *output, workload *advisor.Workload, left advisor.LeftOut, reason string) {
+	if left.Queries == 0 {
+		return
+	}
+	out.Line("left out of the analysis: %d of these queries, %.1f%% of the workload weight, because %s", left.Queries, 100*left.Weight/workload.Weight, reason)
 }
 
 func writeRecommendations(out *output, analysis *advisor.Analysis) {

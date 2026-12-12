@@ -730,6 +730,77 @@ CREATE TRIGGER slow AFTER INSERT ON %[1]s.sink FOR EACH STATEMENT EXECUTE FUNCTI
 	}
 }
 
+const statsRole = "mcp_nostats"
+
+var leftOutLine = regexp.MustCompile(`(?m)^left out of the analysis: (\d+) of these queries, ([0-9.]+)% of the workload weight, because (.*)$`)
+
+func TestWorkloadAdvisorLeavesOutQueriesHiddenFromTheRole(t *testing.T) {
+	schema := ordersSchema(t, "hiddenwork")
+	setup := gateway(t)
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s' IN ROLE pg_read_all_data; EXCEPTION WHEN duplicate_object THEN NULL; END $$", statsRole))
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND (rolsuper OR pg_catalog.pg_has_role(oid, 'pg_read_all_stats', 'USAGE'))", statsRole) != 0 {
+		t.Fatalf("%s has the privileges of pg_read_all_stats, so this test does not reach a role that cannot see the queries of other roles", statsRole)
+	}
+	port := testenv.PrimaryPort(t)
+	node := primary(t)
+	testenv.Exec(t, node, "SELECT pg_stat_statements_reset()")
+	for i := 0; i < 55; i++ {
+		testenv.Exec(t, node, "SELECT pg_catalog.pg_sleep(0.01)")
+		testenv.Exec(t, node, "SELECT 1 AS n, pg_catalog.pg_sleep(0.01)")
+	}
+	join := fmt.Sprintf("SELECT count(*) FROM %[1]s.orders a JOIN %[1]s.orders b ON a.customer_id = b.customer_id WHERE a.status = 'open'", schema)
+	asRole := testenv.Connect(t, nodeURLAs(statsRole, statsRole, port))
+	t.Cleanup(func() { asRole.Close(context.Background()) })
+	for i := 0; i < 70; i++ {
+		testenv.Count(t, asRole, join)
+	}
+	cfg := clusterConfig(config.Restricted)
+	cfg.DatabaseURL = gatewayURLAs(statsRole, statsRole, 15432)
+	text := newHarness(t, cfg).mustCall("analyze_workload_indexes", workloadIndexesInput{})
+
+	var share float64
+	if err := node.QueryRow(context.Background(), `SELECT 100 * pg_catalog.sum(calls * (total_exec_time / calls)) FILTER (WHERE userid <> $1::pg_catalog.regrole::pg_catalog.oid) / pg_catalog.sum(calls * (total_exec_time / calls))
+FROM pg_stat_statements
+WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AND calls >= 50 AND total_exec_time / calls >= 5`, statsRole).Scan(&share); err != nil {
+		t.Fatal(err)
+	}
+	lines := leftOutLine.FindAllStringSubmatch(text, -1)
+	if len(lines) != 1 || lines[0][1] != "2" || !strings.HasPrefix(lines[0][3], "other roles ran them") || !strings.Contains(lines[0][3], "pg_read_all_stats") {
+		t.Fatalf("want one line leaving out the 2 queries hidden from %s, naming pg_read_all_stats:\n%.3000s", statsRole, text)
+	}
+	if got, err := strconv.ParseFloat(lines[0][2], 64); err != nil || got-share > 0.051 || share-got > 0.051 {
+		t.Fatalf("the hidden queries are %s%% of the workload weight, want %.3f%%:\n%.3000s", lines[0][2], share, text)
+	}
+	mustContain(t, text, "workload: 3 queries", "queries analyzed: 1, skipped: 0")
+	listedRow(t, text, "plan total cost per query, before and after all recommended indexes", "SELECT count(*) FROM "+schema+".orders a JOIN")
+}
+
+func TestWorkloadAdvisorLeavesOutQueriesWithoutText(t *testing.T) {
+	node := primary(t)
+	testenv.Exec(t, node, "SELECT pg_stat_statements_reset()")
+	t.Cleanup(func() { testenv.Exec(t, node, "SELECT pg_stat_statements_reset()") })
+	for i := 0; i < 55; i++ {
+		testenv.Exec(t, node, "SELECT pg_catalog.pg_sleep(0.01)")
+		testenv.Exec(t, node, "SELECT 1 AS n, pg_catalog.pg_sleep(0.01)")
+	}
+	var dataDirectory string
+	var size int64
+	if err := node.QueryRow(context.Background(), "SELECT pg_catalog.current_setting('data_directory'), (pg_catalog.pg_stat_file('pg_stat_tmp/pgss_query_texts.stat')).size").Scan(&dataDirectory, &size); err != nil {
+		t.Fatal(err)
+	}
+	textFile := strings.ReplaceAll(dataDirectory+"/pg_stat_tmp/pgss_query_texts.stat", "'", "''")
+	testenv.Exec(t, node, fmt.Sprintf("COPY (SELECT pg_catalog.repeat('x', %d)) TO '%s'", size-1, textFile))
+	if lost := testenv.Count(t, node, "SELECT count(*) FROM pg_stat_statements WHERE calls >= 50 AND query IS NULL AND queryid IS NOT NULL"); lost != 2 {
+		t.Fatalf("%d queries lost their text after the query text file was overwritten, want 2", lost)
+	}
+	text := newHarness(t, clusterConfig(config.Restricted)).mustCall("analyze_workload_indexes", workloadIndexesInput{})
+	lines := leftOutLine.FindAllStringSubmatch(text, -1)
+	if len(lines) != 1 || lines[0][1] != "2" || lines[0][2] != "100.0" || !strings.HasPrefix(lines[0][3], "pg_stat_statements has no text for them") {
+		t.Fatalf("want one line leaving out the 2 queries without text, as 100.0%% of the workload weight:\n%.3000s", text)
+	}
+	mustContain(t, text, "workload: 2 queries", "queries analyzed: 0, skipped: 0")
+}
+
 func listedRow(t *testing.T, text, label, start string) map[string]any {
 	t.Helper()
 	at := strings.Index(text, label+":\n[")
