@@ -732,7 +732,10 @@ CREATE TRIGGER slow AFTER INSERT ON %[1]s.sink FOR EACH STATEMENT EXECUTE FUNCTI
 
 const statsRole = "mcp_nostats"
 
-var leftOutLine = regexp.MustCompile(`(?m)^left out of the analysis: (\d+) of these queries, ([0-9.]+)% of the workload weight, because (.*)$`)
+var (
+	leftOutLine   = regexp.MustCompile(`(?m)^left out of the analysis: (\d+) of these queries, ([0-9.]+)% of the workload weight, because (.*)$`)
+	afterWorkload = regexp.MustCompile(`(?m)^workload: .*\n(.*)$`)
+)
 
 func TestWorkloadAdvisorLeavesOutQueriesHiddenFromTheRole(t *testing.T) {
 	schema := ordersSchema(t, "hiddenwork")
@@ -768,6 +771,9 @@ WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.
 	if len(lines) != 1 || lines[0][1] != "2" || !strings.HasPrefix(lines[0][3], "other roles ran them") || !strings.Contains(lines[0][3], "pg_read_all_stats") {
 		t.Fatalf("want one line leaving out the 2 queries hidden from %s, naming pg_read_all_stats:\n%.3000s", statsRole, text)
 	}
+	if next := afterWorkload.FindStringSubmatch(text); next == nil || next[1] != lines[0][0] {
+		t.Fatalf("want the line leaving out queries right after the workload line:\n%.3000s", text)
+	}
 	if got, err := strconv.ParseFloat(lines[0][2], 64); err != nil || got-share > 0.051 || share-got > 0.051 {
 		t.Fatalf("the hidden queries are %s%% of the workload weight, want %.3f%%:\n%.3000s", lines[0][2], share, text)
 	}
@@ -797,6 +803,9 @@ func TestWorkloadAdvisorLeavesOutQueriesWithoutText(t *testing.T) {
 	lines := leftOutLine.FindAllStringSubmatch(text, -1)
 	if len(lines) != 1 || lines[0][1] != "2" || lines[0][2] != "100.0" || !strings.HasPrefix(lines[0][3], "pg_stat_statements has no text for them") {
 		t.Fatalf("want one line leaving out the 2 queries without text, as 100.0%% of the workload weight:\n%.3000s", text)
+	}
+	if next := afterWorkload.FindStringSubmatch(text); next == nil || next[1] != lines[0][0] {
+		t.Fatalf("want the line leaving out queries right after the workload line:\n%.3000s", text)
 	}
 	mustContain(t, text, "workload: 2 queries", "queries analyzed: 0, skipped: 0")
 }
