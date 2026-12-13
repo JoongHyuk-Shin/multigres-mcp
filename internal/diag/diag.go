@@ -75,7 +75,7 @@ func Run(ctx context.Context, tx *db.Tx, selected []string, sink Sink, cb Callba
 	}
 	sink.Line("sessions of this server left out of activity, lock and wait checks: %d", filtered)
 	if hidden > 0 {
-		sink.Line("sessions hidden from this role: %d of %d; Postgres shows the state, query and wait of a session only to superusers, roles with the privileges of pg_read_all_stats and roles with the privileges of the session's role, so the activity check does not count these as idle in transaction or list them, the wait check does not count them, and the lock check and the vacuums in progress show their values as <insufficient privilege> and null", hidden, sessions)
+		sink.Line("sessions hidden from this role: %d of %d; Postgres shows the state, query and wait of a session only to superusers, roles with the privileges of pg_read_all_stats and roles with the privileges of the session's role, so the activity check does not count these as idle in transaction or list them, the wait check does not count them, the lock check shows their queries as <insufficient privilege> and their state, wait and times as null, and the vacuums in progress show their table, phase and block counts as null", hidden, sessions)
 	}
 	for i, c := range checks {
 		if len(want) > 0 && !want[c.name] {
