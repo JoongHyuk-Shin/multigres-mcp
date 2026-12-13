@@ -69,11 +69,14 @@ func Run(ctx context.Context, tx *db.Tx, selected []string, sink Sink, cb Callba
 	for _, name := range selected {
 		want[name] = true
 	}
-	filtered, err := ourSessions(ctx, tx)
-	if err != nil {
+	var filtered, hidden, sessions int64
+	if err := tx.QueryRow(ctx, sessionCountsQuery, db.ApplicationName).Scan(&filtered, &hidden, &sessions); err != nil {
 		return err
 	}
 	sink.Line("sessions of this server left out of activity, lock and wait checks: %d", filtered)
+	if hidden > 0 {
+		sink.Line("sessions hidden from this role: %d of %d; Postgres shows the state, query and wait of a session only to superusers, roles with the privileges of pg_read_all_stats and roles with the privileges of the session's role, so the activity check does not count these as idle in transaction or list them, the wait check does not count them, and the lock check and the vacuums in progress show their values as <insufficient privilege> and null", hidden, sessions)
+	}
 	for i, c := range checks {
 		if len(want) > 0 && !want[c.name] {
 			continue
@@ -107,12 +110,6 @@ func isCheck(name string) bool {
 	return false
 }
 
-func ourSessions(ctx context.Context, tx *db.Tx) (int64, error) {
-	var n int64
-	err := tx.QueryRow(ctx, ourSessionsQuery, db.ApplicationName).Scan(&n)
-	return n, err
-}
-
 func rowsOf(ctx context.Context, tx *db.Tx, query db.Query, args ...any) ([]map[string]any, error) {
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
@@ -128,6 +125,16 @@ func show(ctx context.Context, tx *db.Tx, sink Sink, label string, query db.Quer
 	}
 	sink.JSON(label, rows)
 	return rows, nil
+}
+
+func nullCount(rows []map[string]any, column string) int {
+	n := 0
+	for _, row := range rows {
+		if row[column] == nil {
+			n++
+		}
+	}
+	return n
 }
 
 func ExtensionSchema(ctx context.Context, tx *db.Tx, name string) (string, error) {
@@ -223,22 +230,34 @@ func locks(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
 }
 
 func activity(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
-	var total, idle, maxConnections int64
-	if err := tx.QueryRow(ctx, connectionsQuery).Scan(&total, &idle, &maxConnections); err != nil {
+	var total, idle, hidden, maxConnections int64
+	if err := tx.QueryRow(ctx, connectionsQuery).Scan(&total, &idle, &hidden, &maxConnections); err != nil {
 		return err
 	}
-	sink.Line("connections: %d of max_connections %d; idle in transaction: %d", total, maxConnections, idle)
-	switch {
-	case total > maxTotalConnections:
-		sink.Line("verdict: warning (more than %d connections, postgres-mcp threshold)", maxTotalConnections)
-	case idle > maxIdleConnections:
-		sink.Line("verdict: warning (more than %d connections idle in transaction, postgres-mcp threshold)", maxIdleConnections)
-	default:
-		sink.Line("verdict: healthy (postgres-mcp thresholds: %d connections, %d idle in transaction)", maxTotalConnections, maxIdleConnections)
+	counts := fmt.Sprintf("connections: %d of max_connections %d; idle in transaction: %d", total, maxConnections, idle)
+	if hidden > 0 {
+		counts += fmt.Sprintf(", not counting the %d sessions hidden from this role", hidden)
 	}
+	sink.Line("%s", counts)
+	sink.Line("verdict: %s", activityVerdict(total, idle, hidden))
 	sink.Line("sessions that came through the gateway have no client_addr and show the query as the gateway rewrote it; application_name is shown instead")
 	_, err := show(ctx, tx, sink, "active and idle-in-transaction sessions, longest first", sessionsQuery, db.ApplicationName)
 	return err
+}
+
+func activityVerdict(total, idle, hidden int64) string {
+	switch {
+	case total > maxTotalConnections:
+		return fmt.Sprintf("warning (more than %d connections, postgres-mcp threshold)", maxTotalConnections)
+	case idle > maxIdleConnections:
+		return fmt.Sprintf("warning (more than %d connections idle in transaction, postgres-mcp threshold)", maxIdleConnections)
+	case idle+hidden > maxIdleConnections:
+		return fmt.Sprintf("unknown (the %d sessions hidden from this role could take the connections idle in transaction over %d, the postgres-mcp threshold)", hidden, maxIdleConnections)
+	case hidden > 0:
+		return fmt.Sprintf("healthy (postgres-mcp thresholds: %d connections, %d idle in transaction, met even if the %d sessions hidden from this role are idle in transaction)", maxTotalConnections, maxIdleConnections, hidden)
+	default:
+		return fmt.Sprintf("healthy (postgres-mcp thresholds: %d connections, %d idle in transaction)", maxTotalConnections, maxIdleConnections)
+	}
 }
 
 func waits(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
@@ -308,9 +327,14 @@ func replication(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
 	if _, err := show(ctx, tx, sink, "replication slots", slotsQuery); err != nil {
 		return err
 	}
-	if _, err := show(ctx, tx, sink, "replication connections from this node", walSendersQuery); err != nil {
+	senders, err := rowsOf(ctx, tx, walSendersQuery)
+	if err != nil {
 		return err
 	}
+	if hidden := nullCount(senders, "state"); hidden > 0 {
+		sink.Line("replication connections hidden from this role: %d of %d; Postgres shows their state, positions and lag only to superusers and roles with the privileges of pg_read_all_stats, so these are null below", hidden, len(senders))
+	}
+	sink.JSON("replication connections from this node", senders)
 	sink.Line("verdict: none (postgres-mcp reports lag and slots without a threshold); for the Multigres view of primaries, replicas and lag, call cluster_status")
 	return nil
 }

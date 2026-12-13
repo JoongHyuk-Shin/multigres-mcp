@@ -61,15 +61,22 @@ func TopStatements(ctx context.Context, tx *db.Tx, sink Sink, sortBy string, lim
 		return ErrNoStatements
 	}
 	FullTextGuide(sink, preview, schema)
+	label, query, args := "pg_stat_statements, queries using more than 5% of any resource (time, blocks accessed, read, dirtied, WAL bytes; postgres-mcp threshold)", withSchema(topResourcesTemplate, schema), []any{resourceFraction, preview}
 	switch sortBy {
 	case "total_time":
-		_, err = show(ctx, tx, sink, fmt.Sprintf("pg_stat_statements, %d queries with the most total time", limit), withSchema(topTotalTemplate, schema), limit, preview)
+		label, query, args = fmt.Sprintf("pg_stat_statements, %d queries with the most total time", limit), withSchema(topTotalTemplate, schema), []any{limit, preview}
 	case "mean_time":
-		_, err = show(ctx, tx, sink, fmt.Sprintf("pg_stat_statements, %d queries with the highest mean time", limit), withSchema(topMeanTemplate, schema), limit, preview)
-	default:
-		_, err = show(ctx, tx, sink, "pg_stat_statements, queries using more than 5% of any resource (time, blocks accessed, read, dirtied, WAL bytes; postgres-mcp threshold)", withSchema(topResourcesTemplate, schema), resourceFraction, preview)
+		label, query, args = fmt.Sprintf("pg_stat_statements, %d queries with the highest mean time", limit), withSchema(topMeanTemplate, schema), []any{limit, preview}
 	}
-	return err
+	rows, err := rowsOf(ctx, tx, query, args...)
+	if err != nil {
+		return err
+	}
+	if hidden := nullCount(rows, "queryid"); hidden > 0 {
+		sink.Line("statements hidden from this role: %d of the %d below; other roles ran them, and pg_stat_statements shows the text and queryid of other roles' statements only to superusers and roles with the privileges of pg_read_all_stats, so their query is <insufficient privilege> and their queryid null, while their statistics are shown", hidden, len(rows))
+	}
+	sink.JSON(label, rows)
+	return nil
 }
 
 func FullTextGuide(sink Sink, preview int, schema string) {

@@ -12,7 +12,8 @@ const (
 )
 
 const (
-	ourSessionsQuery     db.Query = `SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity WHERE application_name = $1`
+	sessionCountsQuery db.Query = `SELECT pg_catalog.count(*) FILTER (WHERE application_name = $1), pg_catalog.count(*) FILTER (WHERE state IS NULL AND query = '<insufficient privilege>'), pg_catalog.count(*)
+FROM pg_catalog.pg_stat_activity`
 	extensionSchemaQuery db.Query = `SELECT n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = $1`
 
 	deadRowsQuery db.Query = `SELECT schemaname, relname, n_dead_tup, n_live_tup,
@@ -100,7 +101,7 @@ JOIN pg_catalog.pg_stat_activity b ON b.pid = blocker.pid
 WHERE w.application_name <> $1
 ORDER BY w.query_start`
 
-	connectionsQuery db.Query = `SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE state = 'idle in transaction'),
+	connectionsQuery db.Query = `SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE state = 'idle in transaction'), pg_catalog.count(*) FILTER (WHERE state IS NULL AND query = '<insufficient privilege>'),
        pg_catalog.current_setting('max_connections')::bigint
 FROM pg_catalog.pg_stat_activity`
 	sessionsQuery db.Query = `SELECT pid, application_name, state, backend_type, (pg_catalog.now() - query_start)::text AS running_for,

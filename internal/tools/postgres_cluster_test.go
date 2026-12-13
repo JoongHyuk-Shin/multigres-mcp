@@ -810,7 +810,109 @@ func TestWorkloadAdvisorLeavesOutQueriesWithoutText(t *testing.T) {
 	mustContain(t, text, "workload: 2 queries", "queries analyzed: 0, skipped: 0")
 }
 
-func listedRow(t *testing.T, text, label, start string) map[string]any {
+var (
+	hiddenSessionsLine  = regexp.MustCompile(`(?m)^sessions of this server left out of activity, lock and wait checks: \d+\nsessions hidden from this role: (\d+) of (\d+); ` + regexp.QuoteMeta("Postgres shows the state, query and wait of a session only to superusers, roles with the privileges of pg_read_all_stats and roles with the privileges of the session's role, so the activity check does not count these as idle in transaction or list them, the wait check does not count them, and the lock check and the vacuums in progress show their values as <insufficient privilege> and null") + `$`)
+	hiddenIdleLine      = regexp.MustCompile(`(?m)^connections: (\d+) of max_connections \d+; idle in transaction: \d+, not counting the (\d+) sessions hidden from this role$`)
+	hiddenSendersLine   = regexp.MustCompile(`(?m)^replication connections hidden from this role: (\d+) of (\d+); ` + regexp.QuoteMeta("Postgres shows their state, positions and lag only to superusers and roles with the privileges of pg_read_all_stats, so these are null below") + `\nreplication connections from this node:$`)
+	hiddenStatementLine = regexp.MustCompile(`(?m)^statements hidden from this role: (\d+) of the (\d+) below; ` + regexp.QuoteMeta("other roles ran them, and pg_stat_statements shows the text and queryid of other roles' statements only to superusers and roles with the privileges of pg_read_all_stats, so their query is <insufficient privilege> and their queryid null, while their statistics are shown") + `\n(pg_stat_statements, .*):$`)
+)
+
+func TestDiagnoseSaysWhatPostgresHidesFromTheRole(t *testing.T) {
+	setup := gateway(t)
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s' IN ROLE pg_read_all_data; EXCEPTION WHEN duplicate_object THEN NULL; END $$", statsRole))
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND (rolsuper OR pg_catalog.pg_has_role(oid, 'pg_read_all_stats', 'USAGE'))", statsRole) != 0 {
+		t.Fatalf("%s has the privileges of pg_read_all_stats, so this test does not reach a role from which Postgres hides other roles' sessions", statsRole)
+	}
+	node := primary(t)
+	if testenv.Count(t, node, "SELECT count(*) FROM pg_catalog.pg_stat_replication") == 0 {
+		t.Fatal("the primary has no replication connection, so this test does not reach a hidden one")
+	}
+	testenv.Exec(t, node, "SELECT pg_stat_statements_reset()")
+	for i := 0; i < 3; i++ {
+		testenv.Exec(t, node, "SELECT pg_catalog.pg_sleep(0.2)")
+	}
+	idler := testenv.Connect(t, testenv.NodeURL(testenv.PrimaryPort(t))+"?application_name=diag-hidden-idle")
+	t.Cleanup(func() { idler.Close(context.Background()) })
+	testenv.Exec(t, idler, "BEGIN")
+	testenv.Exec(t, idler, "SELECT 1")
+
+	checks := diagnoseInput{Checks: []string{"activity", "replication", "slow_queries"}}
+	byTotal := topQueriesInput{SortBy: "total_time", Source: "pg_stat_statements"}
+	byMean := topQueriesInput{SortBy: "mean_time", Source: "pg_stat_statements"}
+	cfg := clusterConfig(config.Restricted)
+	cfg.DatabaseURL = gatewayURLAs(statsRole, statsRole, 15432)
+	asRole := newHarness(t, cfg)
+	diagnosed := asRole.mustCall("diagnose", checks)
+	asSuperuser := newHarness(t, clusterConfig(config.Restricted))
+	superDiagnosed := asSuperuser.mustCall("diagnose", checks)
+
+	sessions := hiddenSessionsLine.FindStringSubmatch(diagnosed)
+	if sessions == nil {
+		t.Fatalf("no line counting the sessions hidden from %s right after the line on this server's sessions:\n%.4000s", statsRole, diagnosed)
+	}
+	hidden, _ := strconv.Atoi(sessions[1])
+	all, _ := strconv.Atoi(sessions[2])
+	if hidden < 1 || hidden >= all {
+		t.Fatalf("%d of %d sessions hidden from %s, want at least the idle session postgres opened and fewer than all:\n%s", hidden, all, statsRole, sessions[0])
+	}
+	activity := checkSection(t, diagnosed, "activity")
+	if idle := hiddenIdleLine.FindStringSubmatch(activity); idle == nil || idle[1] != sessions[2] || idle[2] != sessions[1] {
+		t.Fatalf("the connections line does not count all %d sessions and say the idle in transaction count leaves out the %d hidden ones:\n%s", all, hidden, activity)
+	}
+	mustContain(t, activity, fmt.Sprintf("verdict: healthy (postgres-mcp thresholds: 500 connections, 100 idle in transaction, met even if the %d sessions hidden from this role are idle in transaction)", hidden))
+
+	replication := checkSection(t, diagnosed, "replication")
+	senders := hiddenSendersLine.FindStringSubmatch(replication)
+	if senders == nil {
+		t.Fatalf("no line counting the replication connections hidden from %s right before their list:\n%s", statsRole, replication)
+	}
+	senderRows := listOf(t, replication, "replication connections from this node")
+	if senders[1] != strconv.Itoa(countNull(senderRows, "state")) || senders[2] != strconv.Itoa(len(senderRows)) || senders[1] == "0" {
+		t.Fatalf("the line counts %s of %s replication connections hidden, want the rows with a null state among the %d listed, at least one:\n%s", senders[1], senders[2], len(senderRows), replication)
+	}
+
+	statementLists := map[string]string{
+		"diagnose":                   checkSection(t, diagnosed, "slow_queries"),
+		"get_top_queries total_time": asRole.mustCall("get_top_queries", byTotal),
+		"get_top_queries mean_time":  asRole.mustCall("get_top_queries", byMean),
+	}
+	for name, text := range statementLists {
+		statements := hiddenStatementLine.FindStringSubmatch(text)
+		if statements == nil {
+			t.Fatalf("%s: no line counting the statements hidden from %s right before their list:\n%.4000s", name, statsRole, text)
+		}
+		rows := listOf(t, text, statements[3])
+		if statements[1] != strconv.Itoa(countNull(rows, "queryid")) || statements[2] != strconv.Itoa(len(rows)) || statements[1] == "0" {
+			t.Fatalf("%s: the line counts %s of %s statements hidden, want the rows without a queryid among the %d listed, at least one:\n%.4000s", name, statements[1], statements[2], len(rows), text)
+		}
+	}
+
+	superOutputs := map[string]string{
+		"diagnose":                   superDiagnosed,
+		"get_top_queries total_time": asSuperuser.mustCall("get_top_queries", byTotal),
+		"get_top_queries mean_time":  asSuperuser.mustCall("get_top_queries", byMean),
+	}
+	for name, text := range superOutputs {
+		for _, said := range []string{"hidden from this role", "not counting the"} {
+			if strings.Contains(text, said) {
+				t.Fatalf("%s as postgres, from which Postgres hides nothing, says %q:\n%.4000s", name, said, text)
+			}
+		}
+	}
+	mustContain(t, checkSection(t, superDiagnosed, "activity"), "verdict: healthy (postgres-mcp thresholds: 500 connections, 100 idle in transaction)\n")
+}
+
+func countNull(rows []map[string]any, column string) int {
+	n := 0
+	for _, row := range rows {
+		if row[column] == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func listOf(t *testing.T, text, label string) []map[string]any {
 	t.Helper()
 	at := strings.Index(text, label+":\n[")
 	if at < 0 {
@@ -822,6 +924,12 @@ func listedRow(t *testing.T, text, label, start string) map[string]any {
 	if err := decoder.Decode(&rows); err != nil {
 		t.Fatalf("%s: %v\n%.3000s", label, err, text)
 	}
+	return rows
+}
+
+func listedRow(t *testing.T, text, label, start string) map[string]any {
+	t.Helper()
+	rows := listOf(t, text, label)
 	for _, row := range rows {
 		if query, _ := row["query"].(string); strings.HasPrefix(query, start) {
 			return row
