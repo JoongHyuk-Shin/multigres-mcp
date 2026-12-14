@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -206,22 +208,26 @@ func TestTheURLCannotMakePostgreSQLSplitAStatementDifferently(t *testing.T) {
 
 func TestASessionThatSplitsStatementsDifferentlyIsSentNothing(t *testing.T) {
 	for _, c := range []struct{ setting, value string }{{"client_encoding", "SJIS"}, {"standard_conforming_strings", "off"}} {
-		options := gatewayURLWith(t, "options", fmt.Sprintf("-c %s=%s", c.setting, c.value))
-		requireGatewayKeepsOption(t, options, c.setting, c.value)
-		d, err := Open(Options{URL: options, Writable: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(d.Close)
-		for mode, run := range map[string]func(context.Context, Plan, func(context.Context, *Tx) error) (Report, error){"read": d.Read, "write": d.Write} {
-			called := false
-			_, err := run(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
-				called = true
-				return nil
+		for source, urlWithOption := range optionSources {
+			t.Run(c.setting+" from "+source, func(t *testing.T) {
+				uri := urlWithOption(t, fmt.Sprintf("-c %s=%s", c.setting, c.value))
+				requireGatewayKeepsOption(t, uri, c.setting, c.value)
+				d, err := Open(Options{URL: uri, Writable: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(d.Close)
+				for mode, run := range map[string]func(context.Context, Plan, func(context.Context, *Tx) error) (Report, error){"read": d.Read, "write": d.Write} {
+					called := false
+					_, err := run(context.Background(), Plan{Timeout: 5 * time.Second}, func(ctx context.Context, tx *Tx) error {
+						called = true
+						return nil
+					})
+					if called || !namesAll(err, c.setting+" "+c.value, optionSourcesText, sessionEnded, nextSession) {
+						t.Errorf("%s with -c %s=%s in %s: called %t, error %v; want nothing sent and an error naming the value, every place it can be set and that the session was ended", mode, c.setting, c.value, source, called, err)
+					}
+				}
 			})
-			if called || !namesAll(err, c.setting+" "+c.value, "options of DATABASE_URI or PGOPTIONS", sessionEnded, nextSession) {
-				t.Errorf("%s with -c %s=%s in options: called %t, error %v; want nothing sent and an error naming the value, where to remove it and that the session was ended", mode, c.setting, c.value, called, err)
-			}
 		}
 	}
 	d, err := Open(Options{URL: testenv.NodeURL(testenv.PrimaryPort(t)), Writable: true})
@@ -349,7 +355,7 @@ func TestARefusedSessionIsEndedSoTheNextCallGetsAnother(t *testing.T) {
 		called = true
 		return nil
 	})
-	if called || !namesAll(err, "standard_conforming_strings off", "options of DATABASE_URI or PGOPTIONS", "function or trigger", "another client", "remove these settings from those options if they have them", fmt.Sprintf("%s%d)", sessionEnded, polluted), nextSession) {
+	if called || !namesAll(err, "standard_conforming_strings off", optionSourcesText, "function or trigger", "another client", "remove these settings from those options if they have them", fmt.Sprintf("%s%d)", sessionEnded, polluted), nextSession) {
 		t.Errorf("write after a write's function turned standard_conforming_strings off in session %d: called %t, error %v; want nothing sent and an error naming the value, where it can come from, that the fix applies only if those options have it, and that session %d was ended", polluted, called, err, polluted)
 	}
 	var conforming string
@@ -405,7 +411,40 @@ const (
 )
 
 func isReadOnlyDefaultRefusal(err error) bool {
-	return namesAll(err, "default_transaction_read_only off", "options of DATABASE_URI or PGOPTIONS", "another client", "write its name in lower case if they have it", sessionEnded, nextSession)
+	return namesAll(err, "default_transaction_read_only off", "whose name is not written in lower case in the "+optionSourcesText, "another client", "write its name in lower case if they have it", sessionEnded, nextSession)
+}
+
+const (
+	optionSourcesText = "options of DATABASE_URI, of PGOPTIONS or of the connection service named by service= in DATABASE_URI or by PGSERVICE"
+	testService       = "mcp_test"
+)
+
+var optionSources = map[string]func(t *testing.T, option string) string{
+	"the options of DATABASE_URI": func(t *testing.T, option string) string {
+		return gatewayURLWith(t, "options", option)
+	},
+	"PGOPTIONS": func(t *testing.T, option string) string {
+		t.Setenv("PGOPTIONS", option)
+		return testenv.GatewayURL()
+	},
+	"the service named by service= in DATABASE_URI": func(t *testing.T, option string) string {
+		writeServiceFile(t, option)
+		return gatewayURLWith(t, "service", testService)
+	},
+	"the service named by PGSERVICE": func(t *testing.T, option string) string {
+		writeServiceFile(t, option)
+		t.Setenv("PGSERVICE", testService)
+		return testenv.GatewayURL()
+	},
+}
+
+func writeServiceFile(t *testing.T, option string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pg_service.conf")
+	if err := os.WriteFile(path, []byte("["+testService+"]\noptions="+option+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PGSERVICEFILE", path)
 }
 
 func namesAll(err error, parts ...string) bool {

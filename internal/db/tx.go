@@ -476,14 +476,14 @@ func checkStatementReading(encoding, conforming string) error {
 	if encoding == clientEncoding && conforming == conformingStrings {
 		return nil
 	}
-	return fmt.Errorf("this session has client_encoding %s and standard_conforming_strings %s, so nothing was sent: this server checks a statement as PostgreSQL reads it with client_encoding %s and standard_conforming_strings %s and connects with those values, but a session can have others, from -c settings in the options of DATABASE_URI or PGOPTIONS, which the Multigres gateway applies over the connection's own, from a function or trigger that changed them with set_config in an earlier write, which keeps them for the rest of the session, or, through the Multigres gateway, from a pooled server connection on which another client set them; remove these settings from those options if they have them", encoding, conforming, clientEncoding, conformingStrings)
+	return fmt.Errorf("this session has client_encoding %s and standard_conforming_strings %s, so nothing was sent: this server checks a statement as PostgreSQL reads it with client_encoding %s and standard_conforming_strings %s and connects with those values, but a session can have others, from -c settings in the options of DATABASE_URI, of PGOPTIONS or of the connection service named by service= in DATABASE_URI or by PGSERVICE, which the Multigres gateway applies over the connection's own, from a function or trigger that changed them with set_config in an earlier write, which keeps them for the rest of the session, or, through the Multigres gateway, from a pooled server connection on which another client set them; remove these settings from those options if they have them", encoding, conforming, clientEncoding, conformingStrings)
 }
 
 func checkReadOnlyDefault(value string) error {
 	if value == "on" {
 		return nil
 	}
-	return fmt.Errorf("this session has %s %s, so nothing was sent: read-only sessions connect with %s so that a statement run after its transaction has ended is still read-only, but the Multigres gateway can give a session another value, either from a -c %s in the options of DATABASE_URI or PGOPTIONS whose name is not written in lower case, or from a pooled server connection on which another client set it; remove that setting from those options or write its name in lower case if they have it", readOnlyDefault, value, readOnlyOption, readOnlyDefault)
+	return fmt.Errorf("this session has %s %s, so nothing was sent: read-only sessions connect with %s so that a statement run after its transaction has ended is still read-only, but the Multigres gateway can give a session another value, either from a -c %s whose name is not written in lower case in the options of DATABASE_URI, of PGOPTIONS or of the connection service named by service= in DATABASE_URI or by PGSERVICE, or from a pooled server connection on which another client set it; remove that setting from those options or write its name in lower case if they have it", readOnlyDefault, value, readOnlyOption, readOnlyDefault)
 }
 
 func (t *Tx) endRefusedSession(ctx context.Context, refusal error) error {
