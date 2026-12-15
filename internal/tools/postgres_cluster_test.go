@@ -905,10 +905,11 @@ func TestDiagnoseSaysWhatPostgresHidesFromTheRole(t *testing.T) {
 const (
 	columnRole        = "mcp_colonly"
 	noStatisticsLabel = "tables without planner statistics in pg_stats (their costs use planner defaults; ANALYZE them on the primary):\n"
-	hiddenStatsLabel  = "tables whose planner statistics pg_stats hides from the connected role because row-level security applies to it (superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner see them; ANALYZE does not change this, and their text columns count as having no statistics shown in pg_stats):\n"
+	rowSecurityHead   = "tables whose row-level security applies to the connected role"
+	rowSecurityLabel  = rowSecurityHead + ", so pg_stats shows it no planner statistics for them whether they have any or not (superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner see them; ANALYZE on the primary collects their statistics but does not show them to this role; their text columns count as having no statistics shown in pg_stats):\n"
 )
 
-var leftOutOfBloatLine = regexp.MustCompile(`(?m)^btree indexes left out of the bloat estimate because pg_stats hides the statistics of one of their columns from this role \(row-level security applies to the role on the table, or the role may not read the column\): (\d+), of which 100MB or larger: (\d+)\nbloated btree indexes \(100MB or more wasted, postgres-mcp threshold\):$`)
+var leftOutOfBloatLine = regexp.MustCompile(`(?m)^btree indexes left out of the bloat estimate because pg_stats shows this role no statistics for one of their columns, whether the column has any or not \(row-level security applies to the role on the table, or the role may not read the column\): (\d+), of which 100MB or larger: (\d+)\nbloated btree indexes \(100MB or more wasted, postgres-mcp threshold\):$`)
 
 func TestIndexAdvisorsListApartTheTablesWhoseStatisticsRowSecurityHides(t *testing.T) {
 	setup := gateway(t)
@@ -936,21 +937,23 @@ INSERT INTO %[1]s.fresh_orders SELECT g, g %% 1000 FROM generate_series(1, 20000
 
 	unanalyzed := asSuperuser.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded}})
 	mustContain(t, unanalyzed, listed(noStatisticsLabel, "guarded_orders"))
-	if strings.Contains(unanalyzed, "pg_stats hides") {
-		t.Fatalf("as postgres, to which row-level security does not apply, the advisor says pg_stats hides the statistics of a table that has none:\n%.4000s", unanalyzed)
+	if strings.Contains(unanalyzed, rowSecurityHead) {
+		t.Fatalf("as postgres, to which row-level security does not apply, the advisor lists a table among those whose row-level security applies to the role:\n%.4000s", unanalyzed)
 	}
+	unanalyzedAsRole := asRole.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded}})
+	mustContain(t, unanalyzedAsRole, "queries analyzed: 1, skipped: 0, candidate indexes: 0\n"+listed(rowSecurityLabel, "guarded_orders"))
 	testenv.Exec(t, setup, fmt.Sprintf("ANALYZE %s.guarded_orders", schema))
 
 	both := asRole.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded, fresh}})
-	mustContain(t, both, "queries analyzed: 2, skipped: 0, candidate indexes: 1\n"+listed(noStatisticsLabel, "fresh_orders")+listed(hiddenStatsLabel, "guarded_orders"))
+	mustContain(t, both, "queries analyzed: 2, skipped: 0, candidate indexes: 1\n"+listed(noStatisticsLabel, "fresh_orders")+listed(rowSecurityLabel, "guarded_orders"))
 
 	only := asRole.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded}})
-	mustContain(t, only, "queries analyzed: 1, skipped: 0, candidate indexes: 0\n"+listed(hiddenStatsLabel, "guarded_orders")+"no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 3 possible indexes of 1 to 3 columns; already a btree index: 1; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics shown in pg_stats or wider than 40 bytes on average: 2; cannot be built with btree (listed above): 0; refused by hypopg (listed above): 0\n")
+	mustContain(t, only, "queries analyzed: 1, skipped: 0, candidate indexes: 0\n"+listed(rowSecurityLabel, "guarded_orders")+"no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 3 possible indexes of 1 to 3 columns; already a btree index: 1; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics shown in pg_stats or wider than 40 bytes on average: 2; cannot be built with btree (listed above): 0; refused by hypopg (listed above): 0\n")
 
 	superBoth := asSuperuser.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded, fresh}})
 	mustContain(t, superBoth, "queries analyzed: 2, skipped: 0, candidate indexes: ", listed(noStatisticsLabel, "fresh_orders"))
-	if strings.Contains(superBoth, "pg_stats hides") {
-		t.Fatalf("as postgres, to which row-level security does not apply, the advisor says pg_stats hides statistics:\n%.4000s", superBoth)
+	if strings.Contains(superBoth, rowSecurityHead) {
+		t.Fatalf("as postgres, to which row-level security does not apply, the advisor lists a table among those whose row-level security applies to the role:\n%.4000s", superBoth)
 	}
 }
 

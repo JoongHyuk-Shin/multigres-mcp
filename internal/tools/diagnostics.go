@@ -376,7 +376,7 @@ func writeRecommendations(out *output, analysis *advisor.Analysis) {
 		out.JSON("tables without planner statistics in pg_stats (their costs use planner defaults; ANALYZE them on the primary)", analysis.NoStatistics)
 	}
 	if len(analysis.HiddenStatistics) > 0 {
-		out.JSON("tables whose planner statistics pg_stats hides from the connected role because row-level security applies to it (superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner see them; ANALYZE does not change this, and their text columns count as having no statistics shown in pg_stats)", analysis.HiddenStatistics)
+		out.JSON("tables whose row-level security applies to the connected role, so pg_stats shows it no planner statistics for them whether they have any or not (superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner see them; ANALYZE on the primary collects their statistics but does not show them to this role; their text columns count as having no statistics shown in pg_stats)", analysis.HiddenStatistics)
 	}
 	if len(analysis.Skipped) > 0 {
 		skipped := make([]skippedQuery, len(analysis.Skipped))

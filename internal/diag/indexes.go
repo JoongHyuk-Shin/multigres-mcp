@@ -39,7 +39,7 @@ func indexHealth(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
 		return err
 	}
 	if leftOut > 0 {
-		sink.Line("btree indexes left out of the bloat estimate because pg_stats hides the statistics of one of their columns from this role (row-level security applies to the role on the table, or the role may not read the column): %d, of which 100MB or larger: %d", leftOut, large)
+		sink.Line("btree indexes left out of the bloat estimate because pg_stats shows this role no statistics for one of their columns, whether the column has any or not (row-level security applies to the role on the table, or the role may not read the column): %d, of which 100MB or larger: %d", leftOut, large)
 	}
 	bloated, err := show(ctx, tx, sink, "bloated btree indexes (100MB or more wasted, postgres-mcp threshold)", indexBloatQuery, minIndexBloat)
 	if err != nil {
