@@ -5,6 +5,7 @@ package diag
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -110,5 +111,96 @@ func TestPeriodLeavesTheTransactionUsableWhenItsLookupsFail(t *testing.T) {
 	}
 	if strings.Contains(text, "database statistics reset: unknown") {
 		t.Fatalf("a lookup that was not made to fail could not run:\n%s", text)
+	}
+}
+
+func TestBloatEstimateLeavesOutIndexesWithAColumnHiddenFromTheRole(t *testing.T) {
+	const role = "mcp_colonly"
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s'; EXCEPTION WHEN duplicate_object THEN NULL; END $$", role))
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND (rolsuper OR rolbypassrls OR pg_catalog.pg_has_role(oid, 'pg_read_all_data', 'USAGE'))", role) != 0 {
+		t.Fatalf("%s may read every column, so this test does not reach a column whose statistics pg_stats hides", role)
+	}
+	schema := testenv.Schema(t, "bloatcols")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.split (a int, b int);
+INSERT INTO %[1]s.split SELECT g, g %% 100 FROM generate_series(1, 5000) g;
+CREATE INDEX split_a ON %[1]s.split (a);
+CREATE INDEX split_ab ON %[1]s.split (a, b);
+GRANT USAGE ON SCHEMA %[1]s TO %[2]s;
+GRANT SELECT (a) ON %[1]s.split TO %[2]s;
+ANALYZE %[1]s.split`, schema, role))
+	estimated := func(url string) string {
+		t.Helper()
+		d, err := db.Open(db.Options{URL: url})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		var names []string
+		_, err = d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
+			rows, err := rowsOf(ctx, tx, indexBloatQuery, 0)
+			for _, row := range rows {
+				if row["schema"] == schema {
+					names = append(names, fmt.Sprint(row["index"]))
+				}
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sort.Strings(names)
+		return strings.Join(names, ",")
+	}
+	roleURL := fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role)
+	if got := estimated(roleURL); got != "split_a" {
+		t.Errorf("as %s, which may read column a alone, the bloat estimate covers %q, want split_a and not split_ab, whose column b pg_stats hides", role, got)
+	}
+	if got := estimated(testenv.GatewayURL()); got != "split_a,split_ab" {
+		t.Errorf("as postgres, the bloat estimate covers %q, want split_a,split_ab", got)
+	}
+}
+
+func TestIndexesLeftOutOfTheBloatEstimateAreSizedByTheirFiles(t *testing.T) {
+	const role = "mcp_colonly"
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s'; EXCEPTION WHEN duplicate_object THEN NULL; END $$", role))
+	schema := testenv.Schema(t, "bloatsize")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.grown (a int, b int) WITH (autovacuum_enabled = off);
+CREATE INDEX grown_ab ON %[1]s.grown (a, b);
+INSERT INTO %[1]s.grown SELECT g, g FROM generate_series(1, 20000) g;
+GRANT USAGE ON SCHEMA %[1]s TO %[2]s;
+GRANT SELECT (a) ON %[1]s.grown TO %[2]s`, schema, role))
+	index := schema + ".grown_ab"
+	size := testenv.Count(t, setup, "SELECT pg_catalog.pg_relation_size($1::text::regclass)", index)
+	if counted := testenv.Count(t, setup, "SELECT relpages::bigint * pg_catalog.current_setting('block_size')::bigint FROM pg_catalog.pg_class WHERE oid = $1::text::regclass", index); counted >= size {
+		t.Fatalf("pg_class.relpages of %s already covers its %d bytes (%d), so this test does not tell its file size from the size the bloat estimate uses", index, size, counted)
+	}
+	d, err := db.Open(db.Options{URL: fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	leftOut := func() (all, large int64) {
+		t.Helper()
+		_, err := d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
+			return tx.QueryRow(ctx, bloatLeftOutQuery, size).Scan(&all, &large)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return all, large
+	}
+	userBtree := testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_stat_user_indexes ui JOIN pg_catalog.pg_class ic ON ic.oid = ui.indexrelid JOIN pg_catalog.pg_am am ON am.oid = ic.relam WHERE am.amname = 'btree'")
+	hiddenAll, hiddenLarge := leftOut()
+	if hiddenAll > userBtree {
+		t.Errorf("as %s, %d indexes are said to be left out of the bloat estimate, more than the %d btree indexes of user tables it covers", role, hiddenAll, userBtree)
+	}
+	testenv.Exec(t, setup, fmt.Sprintf("GRANT SELECT (b) ON %s.grown TO %s", schema, role))
+	shownAll, shownLarge := leftOut()
+	if hiddenAll-shownAll != 1 || hiddenLarge-shownLarge != 1 {
+		t.Errorf("granting %s column b of %s.grown, the indexes left out went from %d to %d and those of %d bytes or more from %d to %d; want one fewer of each, as the file of %s is %d bytes although pg_class.relpages counts fewer", role, schema, hiddenAll, shownAll, size, hiddenLarge, shownLarge, index, size)
 	}
 }

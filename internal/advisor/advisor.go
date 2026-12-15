@@ -78,6 +78,7 @@ type Analysis struct {
 	Analyzed         int
 	Skipped          []Skipped
 	NoStatistics     []string
+	HiddenStatistics []string
 	NotIndexable     []NotIndexable
 	Refused          []Refused
 	Candidates       int
@@ -136,7 +137,7 @@ func Recommend(ctx context.Context, tx *db.Tx, queries []Query, opts Options) (*
 	if err != nil {
 		return nil, err
 	}
-	analysis.NoStatistics = withoutStatistics(parsed, tables, columns)
+	analysis.NoStatistics, analysis.HiddenStatistics = withoutStatistics(parsed, tables, columns)
 	before, err := s.baseline(ctx, parsed, analysis, opts.Describe)
 	if err != nil {
 		return nil, err
@@ -247,9 +248,8 @@ func ordinaryOIDs(tables map[relation]table) []uint32 {
 	return oids
 }
 
-func withoutStatistics(queries []*workloadQuery, tables map[relation]table, columns map[uint32]map[string]column) []string {
+func withoutStatistics(queries []*workloadQuery, tables map[relation]table, columns map[uint32]map[string]column) (missing, hidden []string) {
 	seen := map[uint32]bool{}
-	var missing []string
 	for _, query := range queries {
 		for _, rel := range query.rels {
 			t := tables[rel]
@@ -257,12 +257,16 @@ func withoutStatistics(queries []*workloadQuery, tables map[relation]table, colu
 				continue
 			}
 			seen[t.oid] = true
-			if !hasStatistics(columns[t.oid]) {
+			switch {
+			case hasStatistics(columns[t.oid]):
+			case t.rowSecurity:
+				hidden = append(hidden, t.String())
+			default:
 				missing = append(missing, t.String())
 			}
 		}
 	}
-	return missing
+	return missing, hidden
 }
 
 func hasStatistics(columns map[string]column) bool {
@@ -666,7 +670,7 @@ func (s *session) noCandidate(notIndexable int) string {
 	if possible == 0 {
 		return "no candidate index, because the analyzed queries filter, join, sort or group on no column of an ordinary user table"
 	}
-	return fmt.Sprintf("no candidate index; the columns the analyzed queries filter, join, sort or group on give %d possible indexes of 1 to %d columns; already a btree index: %d; include a text column (text, or varchar or char longer than %d or without a length) with no statistics or wider than %.0f bytes on average: %d; cannot be built with btree (listed above): %d; refused by hypopg (listed above): %d",
+	return fmt.Sprintf("no candidate index; the columns the analyzed queries filter, join, sort or group on give %d possible indexes of 1 to %d columns; already a btree index: %d; include a text column (text, or varchar or char longer than %d or without a length) with no statistics shown in pg_stats or wider than %.0f bytes on average: %d; cannot be built with btree (listed above): %d; refused by hypopg (listed above): %d",
 		possible, maxIndexWidth, s.indexed, maxTextLength, longTextWidth, s.longText, notIndexable, len(s.refused))
 }
 

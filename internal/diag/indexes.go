@@ -2,6 +2,7 @@ package diag
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -33,16 +34,32 @@ func indexHealth(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
 	if err != nil {
 		return err
 	}
+	var leftOut, large int64
+	if err := tx.QueryRow(ctx, bloatLeftOutQuery, minIndexBloat).Scan(&leftOut, &large); err != nil {
+		return err
+	}
+	if leftOut > 0 {
+		sink.Line("btree indexes left out of the bloat estimate because pg_stats hides the statistics of one of their columns from this role (row-level security applies to the role on the table, or the role may not read the column): %d, of which 100MB or larger: %d", leftOut, large)
+	}
 	bloated, err := show(ctx, tx, sink, "bloated btree indexes (100MB or more wasted, postgres-mcp threshold)", indexBloatQuery, minIndexBloat)
 	if err != nil {
 		return err
 	}
-	if len(invalid) > 0 || len(duplicated) > 0 || len(unused) > 0 || len(bloated) > 0 {
-		sink.Line("verdict: warning (postgres-mcp thresholds)")
-	} else {
-		sink.Line("verdict: healthy (postgres-mcp thresholds)")
-	}
+	sink.Line("verdict: %s", indexVerdict(len(invalid) > 0 || len(duplicated) > 0 || len(unused) > 0 || len(bloated) > 0, leftOut, large))
 	return nil
+}
+
+func indexVerdict(found bool, leftOut, large int64) string {
+	switch {
+	case found:
+		return "warning (postgres-mcp thresholds)"
+	case large > 0:
+		return fmt.Sprintf("unknown (the %d btree indexes of 100MB or more left out of the bloat estimate could reach the postgres-mcp threshold of 100MB wasted)", large)
+	case leftOut > 0:
+		return fmt.Sprintf("healthy (postgres-mcp thresholds, met even if the %d btree indexes left out of the bloat estimate are all wasted space, as each is smaller than 100MB)", leftOut)
+	default:
+		return "healthy (postgres-mcp thresholds)"
+	}
 }
 
 func loadIndexes(ctx context.Context, tx *db.Tx) ([]indexInfo, error) {

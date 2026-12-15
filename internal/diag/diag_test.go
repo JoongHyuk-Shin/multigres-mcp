@@ -21,3 +21,22 @@ func TestActivityVerdictCountsHiddenSessionsAsIdleInTransaction(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexVerdictCountsTheIndexesLeftOutOfTheBloatEstimate(t *testing.T) {
+	for _, c := range []struct {
+		found          bool
+		leftOut, large int64
+		want           string
+	}{
+		{false, 0, 0, "healthy (postgres-mcp thresholds)"},
+		{false, 3, 0, "healthy (postgres-mcp thresholds, met even if the 3 btree indexes left out of the bloat estimate are all wasted space, as each is smaller than 100MB)"},
+		{false, 3, 1, "unknown (the 1 btree indexes of 100MB or more left out of the bloat estimate could reach the postgres-mcp threshold of 100MB wasted)"},
+		{false, 3, 3, "unknown (the 3 btree indexes of 100MB or more left out of the bloat estimate could reach the postgres-mcp threshold of 100MB wasted)"},
+		{true, 3, 1, "warning (postgres-mcp thresholds)"},
+		{true, 0, 0, "warning (postgres-mcp thresholds)"},
+	} {
+		if got := indexVerdict(c.found, c.leftOut, c.large); got != c.want {
+			t.Errorf("found %v, %d left out, %d of them 100MB or more: verdict %q, want %q", c.found, c.leftOut, c.large, got, c.want)
+		}
+	}
+}

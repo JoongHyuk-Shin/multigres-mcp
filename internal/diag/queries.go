@@ -173,6 +173,11 @@ ORDER BY pg_catalog.pg_relation_size(i.indexrelid) DESC, relname`
     JOIN pg_catalog.pg_namespace ON pg_namespace.oid = pg_class.relnamespace
     JOIN pg_catalog.pg_am ON pg_class.relam = pg_am.oid
     WHERE pg_am.amname = 'btree'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.unnest(pg_index.indkey::pg_catalog.int2[]) AS k(attnum)
+          WHERE k.attnum > 0
+            AND NOT pg_catalog.has_column_privilege(pg_index.indrelid, k.attnum, 'select'))
 ),
 index_item_sizes AS (
     SELECT i.nspname, i.relname, i.reltuples, i.relpages, i.relam,
@@ -217,6 +222,19 @@ FROM raw_bloat rb
 JOIN pg_catalog.pg_index i ON i.indexrelid = rb.indexrelid
 WHERE wastedbytes >= $1
 ORDER BY wastedbytes DESC, index_name`
+	bloatLeftOutQuery db.Query = `SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE pg_catalog.pg_relation_size(i.indexrelid) >= $1)
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = i.indexrelid
+WHERE am.amname = 'btree'
+  AND EXISTS (
+      SELECT 1
+      FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[]) AS k(attnum)
+      JOIN pg_catalog.pg_class AS t ON t.oid = i.indrelid
+      WHERE k.attnum > 0
+        AND NOT (pg_catalog.has_column_privilege(t.oid, k.attnum, 'select')
+                 AND (t.relrowsecurity = false OR NOT pg_catalog.row_security_active(t.oid))))`
 
 	sequencesQuery db.Query = `WITH defaults AS (
     SELECT n.nspname AS table_schema, c.relname AS table, a.attname AS column,

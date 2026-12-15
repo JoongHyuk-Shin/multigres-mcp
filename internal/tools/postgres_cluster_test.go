@@ -540,7 +540,7 @@ END $$`, schema))
 	mustContain(t, both, "queries analyzed: 2, skipped: 0, candidate indexes: 1\n", refused(row(schema, 3)), fmt.Sprintf(`"definition": "CREATE INDEX ON \"%s\".\"open_orders\" USING btree (\"customer_id\")"`, schema), cleanEnd)
 
 	only := h.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded, fmt.Sprintf("SELECT * FROM %s.guarded_orders WHERE customer_id = 42", twin)}})
-	mustContain(t, only, refused(row(schema, 3), row(twin, 1))+"no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 4 possible indexes of 1 to 3 columns; already a btree index: 0; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics or wider than 40 bytes on average: 0; cannot be built with btree (listed above): 0; refused by hypopg (listed above): 4\n")
+	mustContain(t, only, refused(row(schema, 3), row(twin, 1))+"no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 4 possible indexes of 1 to 3 columns; already a btree index: 0; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics shown in pg_stats or wider than 40 bytes on average: 0; cannot be built with btree (listed above): 0; refused by hypopg (listed above): 4\n")
 
 	text, isError := h.call("analyze_query_indexes", queryIndexesInput{Queries: []string{fmt.Sprintf("SELECT * FROM %s.broken_orders WHERE customer_id = 42", schema)}})
 	if !isError {
@@ -610,7 +610,7 @@ ANALYZE %[1]s.wide; ANALYZE %[1]s.narrow`, schema))
 	}{
 		{"nothing analyzed", "SELECT 1", 0, "no recommendation: no query was analyzed"},
 		{"no column to index", "SELECT count(*) FROM %s.wide", 0, "no recommendation: no candidate index, because the analyzed queries filter, join, sort or group on no column of an ordinary user table"},
-		{"every possible index left out", "SELECT * FROM %s.wide WHERE id = 5 AND pad = 'x' AND tags::text = 'x'", 0, "no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 7 possible indexes of 1 to 3 columns; already a btree index: 1; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics or wider than 40 bytes on average: 4; cannot be built with btree (listed above): 2; refused by hypopg (listed above): 0"},
+		{"every possible index left out", "SELECT * FROM %s.wide WHERE id = 5 AND pad = 'x' AND tags::text = 'x'", 0, "no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 7 possible indexes of 1 to 3 columns; already a btree index: 1; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics shown in pg_stats or wider than 40 bytes on average: 4; cannot be built with btree (listed above): 2; refused by hypopg (listed above): 0"},
 		{"over the size budget", "SELECT * FROM %s.wide WHERE a = 42", 1, searched(1, 1, 0, 0)},
 		{"small gain", "SELECT * FROM %s.narrow WHERE b < 45", 0, searched(10000, 0, 1, 0)},
 		{"too little for its size", "SELECT * FROM %s.narrow WHERE b < 8", 0, searched(10000, 0, 0, 1)},
@@ -900,6 +900,117 @@ func TestDiagnoseSaysWhatPostgresHidesFromTheRole(t *testing.T) {
 		}
 	}
 	mustContain(t, checkSection(t, superDiagnosed, "activity"), "verdict: healthy (postgres-mcp thresholds: 500 connections, 100 idle in transaction)\n")
+}
+
+const (
+	columnRole        = "mcp_colonly"
+	noStatisticsLabel = "tables without planner statistics in pg_stats (their costs use planner defaults; ANALYZE them on the primary):\n"
+	hiddenStatsLabel  = "tables whose planner statistics pg_stats hides from the connected role because row-level security applies to it (superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner see them; ANALYZE does not change this, and their text columns count as having no statistics shown in pg_stats):\n"
+)
+
+var leftOutOfBloatLine = regexp.MustCompile(`(?m)^btree indexes left out of the bloat estimate because pg_stats hides the statistics of one of their columns from this role \(row-level security applies to the role on the table, or the role may not read the column\): (\d+), of which 100MB or larger: (\d+)\nbloated btree indexes \(100MB or more wasted, postgres-mcp threshold\):$`)
+
+func TestIndexAdvisorsListApartTheTablesWhoseStatisticsRowSecurityHides(t *testing.T) {
+	setup := gateway(t)
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s' IN ROLE pg_read_all_data; EXCEPTION WHEN duplicate_object THEN NULL; END $$", statsRole))
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND (rolsuper OR rolbypassrls)", statsRole) != 0 {
+		t.Fatalf("row-level security does not apply to %s, so this test does not reach statistics pg_stats hides", statsRole)
+	}
+	schema := testenv.Schema(t, "rlsstats")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.guarded_orders (id int, customer_id int, status text) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.guarded_orders SELECT g, g %% 1000, CASE WHEN g %% 10 = 0 THEN 'open' ELSE 'closed' END FROM generate_series(1, 20000) g;
+CREATE INDEX ON %[1]s.guarded_orders (customer_id);
+ALTER TABLE %[1]s.guarded_orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY everyone ON %[1]s.guarded_orders USING (true);
+CREATE TABLE %[1]s.fresh_orders (id int, customer_id int) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.fresh_orders SELECT g, g %% 1000 FROM generate_series(1, 20000) g`, schema))
+	guarded := fmt.Sprintf("SELECT * FROM %s.guarded_orders WHERE customer_id = 42 AND status = 'open'", schema)
+	fresh := fmt.Sprintf("SELECT * FROM %s.fresh_orders WHERE customer_id = 42", schema)
+	listed := func(label, table string) string {
+		return label + "[\n  \"" + schema + "." + table + "\"\n]\n"
+	}
+	cfg := clusterConfig(config.Restricted)
+	cfg.DatabaseURL = gatewayURLAs(statsRole, statsRole, 15432)
+	asRole := newHarness(t, cfg)
+	asSuperuser := newHarness(t, clusterConfig(config.Restricted))
+
+	unanalyzed := asSuperuser.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded}})
+	mustContain(t, unanalyzed, listed(noStatisticsLabel, "guarded_orders"))
+	if strings.Contains(unanalyzed, "pg_stats hides") {
+		t.Fatalf("as postgres, to which row-level security does not apply, the advisor says pg_stats hides the statistics of a table that has none:\n%.4000s", unanalyzed)
+	}
+	testenv.Exec(t, setup, fmt.Sprintf("ANALYZE %s.guarded_orders", schema))
+
+	both := asRole.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded, fresh}})
+	mustContain(t, both, "queries analyzed: 2, skipped: 0, candidate indexes: 1\n"+listed(noStatisticsLabel, "fresh_orders")+listed(hiddenStatsLabel, "guarded_orders"))
+
+	only := asRole.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded}})
+	mustContain(t, only, "queries analyzed: 1, skipped: 0, candidate indexes: 0\n"+listed(hiddenStatsLabel, "guarded_orders")+"no recommendation: no candidate index; the columns the analyzed queries filter, join, sort or group on give 3 possible indexes of 1 to 3 columns; already a btree index: 1; include a text column (text, or varchar or char longer than 100 or without a length) with no statistics shown in pg_stats or wider than 40 bytes on average: 2; cannot be built with btree (listed above): 0; refused by hypopg (listed above): 0\n")
+
+	superBoth := asSuperuser.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{guarded, fresh}})
+	mustContain(t, superBoth, "queries analyzed: 2, skipped: 0, candidate indexes: ", listed(noStatisticsLabel, "fresh_orders"))
+	if strings.Contains(superBoth, "pg_stats hides") {
+		t.Fatalf("as postgres, to which row-level security does not apply, the advisor says pg_stats hides statistics:\n%.4000s", superBoth)
+	}
+}
+
+func TestIndexHealthCountsTheIndexesWhoseStatisticsPgStatsHides(t *testing.T) {
+	setup := gateway(t)
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s' IN ROLE pg_read_all_data; EXCEPTION WHEN duplicate_object THEN NULL; END $$", statsRole))
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s'; EXCEPTION WHEN duplicate_object THEN NULL; END $$", columnRole))
+	if n := testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = ANY($1) AND (rolsuper OR rolbypassrls)", []string{statsRole, columnRole}); n != 0 {
+		t.Fatalf("row-level security does not apply to %d of %s and %s, so this test does not reach statistics pg_stats hides", n, statsRole, columnRole)
+	}
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND pg_catalog.pg_has_role(oid, 'pg_read_all_data', 'USAGE')", columnRole) != 0 {
+		t.Fatalf("%s has the privileges of pg_read_all_data, so this test does not reach a column it may not read", columnRole)
+	}
+	checks := diagnoseInput{Checks: []string{"index_health"}}
+	as := func(role string) *harness {
+		cfg := clusterConfig(config.Restricted)
+		cfg.DatabaseURL = gatewayURLAs(role, role, 15432)
+		return newHarness(t, cfg)
+	}
+	harnesses := map[string]*harness{statsRole: as(statsRole), columnRole: as(columnRole), "postgres": newHarness(t, clusterConfig(config.Restricted))}
+	leftOut := func() map[string]int {
+		counts := map[string]int{}
+		for who, h := range harnesses {
+			section := checkSection(t, h.mustCall("diagnose", checks), "index_health")
+			m := leftOutOfBloatLine.FindStringSubmatch(section)
+			if m == nil {
+				if strings.Contains(section, "left out of the bloat estimate") {
+					t.Fatalf("as %s, the line on the indexes left out of the bloat estimate is not right before the bloated index list:\n%s", who, section)
+				}
+				continue
+			}
+			if who == "postgres" {
+				t.Fatalf("as postgres, from whom pg_stats hides nothing, index_health writes a line on indexes left out of the bloat estimate:\n%s", m[0])
+			}
+			if m[2] != "0" {
+				t.Fatalf("as %s, %s of the indexes left out of the bloat estimate are said to be 100MB or larger, but no index of this cluster is that large:\n%s", who, m[2], m[0])
+			}
+			counts[who], _ = strconv.Atoi(m[1])
+		}
+		return counts
+	}
+	before := leftOut()
+	schema := testenv.Schema(t, "hiddenidx")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.guarded (a int, b int);
+CREATE TABLE %[1]s.open (a int, b int);
+INSERT INTO %[1]s.guarded SELECT g, g %% 100 FROM generate_series(1, 5000) g;
+INSERT INTO %[1]s.open SELECT g, g %% 100 FROM generate_series(1, 5000) g;
+CREATE INDEX ON %[1]s.guarded (a); CREATE INDEX ON %[1]s.guarded (a, b);
+CREATE INDEX ON %[1]s.open (a); CREATE INDEX ON %[1]s.open (a, b); CREATE INDEX ON %[1]s.open USING hash (b);
+ALTER TABLE %[1]s.guarded ENABLE ROW LEVEL SECURITY;
+CREATE POLICY everyone ON %[1]s.guarded USING (true);
+GRANT USAGE ON SCHEMA %[1]s TO %[2]s;
+GRANT SELECT (a) ON %[1]s.open TO %[2]s;
+ANALYZE %[1]s.guarded; ANALYZE %[1]s.open`, schema, columnRole))
+	after := leftOut()
+	for who, want := range map[string]int{statsRole: 2, columnRole: 3, "postgres": 0} {
+		if got := after[who] - before[who]; got != want {
+			t.Errorf("as %s, the indexes left out of the bloat estimate went from %d to %d after adding the two btree indexes of a table with row-level security and the btree indexes on (a) and (a, b) and a hash index on (b) of a table whose column a alone %s may read; want %d more", who, before[who], after[who], columnRole, want)
+		}
+	}
 }
 
 func countNull(rows []map[string]any, column string) int {

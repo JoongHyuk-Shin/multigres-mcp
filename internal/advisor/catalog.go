@@ -11,7 +11,8 @@ import (
 
 const (
 	relationQuery db.Query = `SELECT c.oid, n.nspname, c.relname,
-       c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'multigres', 'pg_toast')
+       c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'multigres', 'pg_toast'),
+       c.relrowsecurity AND pg_catalog.row_security_active(c.oid)
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE c.oid = pg_catalog.to_regclass($1)`
@@ -56,6 +57,7 @@ type table struct {
 	oid          uint32
 	schema, name string
 	ordinary     bool
+	rowSecurity  bool
 }
 
 func (t table) String() string { return t.schema + "." + t.name }
@@ -125,7 +127,7 @@ func resolve(ctx context.Context, tx *db.Tx, rels []relation) (map[relation]tabl
 			parts = []string{rel.schema, rel.name}
 		}
 		var found table
-		err := tx.QueryRow(ctx, relationQuery, pgx.Identifier(parts).Sanitize()).Scan(&found.oid, &found.schema, &found.name, &found.ordinary)
+		err := tx.QueryRow(ctx, relationQuery, pgx.Identifier(parts).Sanitize()).Scan(&found.oid, &found.schema, &found.name, &found.ordinary, &found.rowSecurity)
 		if err == pgx.ErrNoRows {
 			tables[rel] = table{}
 			continue
