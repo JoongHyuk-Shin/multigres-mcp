@@ -906,7 +906,7 @@ const (
 	columnRole        = "mcp_colonly"
 	noStatisticsLabel = "tables without planner statistics in pg_stats (their costs use planner defaults; ANALYZE them on the primary):\n"
 	rowSecurityHead   = "tables whose row-level security applies to the connected role"
-	rowSecurityLabel  = rowSecurityHead + ", so pg_stats shows it no planner statistics for them whether they have any or not (superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner see them; ANALYZE on the primary collects their statistics but does not show them to this role; their text columns count as having no statistics shown in pg_stats):\n"
+	rowSecurityLabel  = rowSecurityHead + ", so pg_stats shows it no planner statistics for them whether they have any or not (row-level security does not apply to superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner; ANALYZE on the primary collects their statistics but does not show them to this role; their text columns count as having no statistics shown in pg_stats):\n"
 )
 
 var leftOutOfBloatLine = regexp.MustCompile(`(?m)^btree indexes left out of the bloat estimate because pg_stats shows this role no statistics for one of their columns, whether the column has any or not \(row-level security applies to the role on the table, or the role may not read the column\): (\d+), of which 100MB or larger: (\d+)\nbloated btree indexes \(100MB or more wasted, postgres-mcp threshold\):$`)
