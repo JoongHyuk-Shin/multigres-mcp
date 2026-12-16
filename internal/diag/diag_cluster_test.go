@@ -162,7 +162,7 @@ ANALYZE %[1]s.split`, schema, role))
 	}
 }
 
-func TestIndexesLeftOutOfTheBloatEstimateAreSizedByTheirFiles(t *testing.T) {
+func TestIndexesLeftOutOfTheBloatEstimateAreSizedByTheirPageCount(t *testing.T) {
 	const role = "mcp_colonly"
 	setup := testenv.Connect(t, testenv.GatewayURL())
 	defer setup.Close(context.Background())
@@ -175,7 +175,8 @@ GRANT USAGE ON SCHEMA %[1]s TO %[2]s;
 GRANT SELECT (a) ON %[1]s.grown TO %[2]s`, schema, role))
 	index := schema + ".grown_ab"
 	size := testenv.Count(t, setup, "SELECT pg_catalog.pg_relation_size($1::text::regclass)", index)
-	if counted := testenv.Count(t, setup, "SELECT relpages::bigint * pg_catalog.current_setting('block_size')::bigint FROM pg_catalog.pg_class WHERE oid = $1::text::regclass", index); counted >= size {
+	counted := testenv.Count(t, setup, "SELECT relpages::bigint * pg_catalog.current_setting('block_size')::bigint FROM pg_catalog.pg_class WHERE oid = $1::text::regclass", index)
+	if counted >= size {
 		t.Fatalf("pg_class.relpages of %s already covers its %d bytes (%d), so this test does not tell its file size from the size the bloat estimate uses", index, size, counted)
 	}
 	d, err := db.Open(db.Options{URL: fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role)})
@@ -183,24 +184,34 @@ GRANT SELECT (a) ON %[1]s.grown TO %[2]s`, schema, role))
 		t.Fatal(err)
 	}
 	defer d.Close()
-	leftOut := func() (all, large int64) {
+	leftOut := func(threshold int64) (all, large int64) {
 		t.Helper()
 		_, err := d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
-			return tx.QueryRow(ctx, bloatLeftOutQuery, size).Scan(&all, &large)
+			return tx.QueryRow(ctx, bloatLeftOutQuery, threshold).Scan(&all, &large)
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return all, large
 	}
+	thresholds := []int64{counted - 1, counted, size - 1}
+	wantFewer := []int64{1, 0, 0}
 	userBtree := testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_stat_user_indexes ui JOIN pg_catalog.pg_class ic ON ic.oid = ui.indexrelid JOIN pg_catalog.pg_am am ON am.oid = ic.relam WHERE am.amname = 'btree'")
-	hiddenAll, hiddenLarge := leftOut()
+	hiddenAll, _ := leftOut(size)
 	if hiddenAll > userBtree {
 		t.Errorf("as %s, %d indexes are said to be left out of the bloat estimate, more than the %d btree indexes of user tables it covers", role, hiddenAll, userBtree)
 	}
+	hiddenLarge := make([]int64, len(thresholds))
+	for i, threshold := range thresholds {
+		_, hiddenLarge[i] = leftOut(threshold)
+	}
 	testenv.Exec(t, setup, fmt.Sprintf("GRANT SELECT (b) ON %s.grown TO %s", schema, role))
-	shownAll, shownLarge := leftOut()
-	if hiddenAll-shownAll != 1 || hiddenLarge-shownLarge != 1 {
-		t.Errorf("granting %s column b of %s.grown, the indexes left out went from %d to %d and those of %d bytes or more from %d to %d; want one fewer of each, as the file of %s is %d bytes although pg_class.relpages counts fewer", role, schema, hiddenAll, shownAll, size, hiddenLarge, shownLarge, index, size)
+	if shownAll, _ := leftOut(size); hiddenAll-shownAll != 1 {
+		t.Errorf("granting %s column b of %s.grown, the indexes left out went from %d to %d; want one fewer", role, schema, hiddenAll, shownAll)
+	}
+	for i, threshold := range thresholds {
+		if _, shownLarge := leftOut(threshold); hiddenLarge[i]-shownLarge != wantFewer[i] {
+			t.Errorf("with a threshold of %d bytes, granting %s column b of %s.grown took %d indexes off those counted as larger than it, want %d, as pg_class.relpages counts %d bytes for %s and its file is %d bytes", threshold, role, schema, hiddenLarge[i]-shownLarge, wantFewer[i], counted, index, size)
+		}
 	}
 }

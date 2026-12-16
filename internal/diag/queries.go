@@ -222,7 +222,7 @@ FROM raw_bloat rb
 JOIN pg_catalog.pg_index i ON i.indexrelid = rb.indexrelid
 WHERE wastedbytes >= $1
 ORDER BY wastedbytes DESC, index_name`
-	bloatLeftOutQuery db.Query = `SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE pg_catalog.pg_relation_size(i.indexrelid) >= $1)
+	bloatLeftOutQuery db.Query = `SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE ic.relpages::bigint * pg_catalog.current_setting('block_size')::bigint > $1)
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
 JOIN pg_catalog.pg_am am ON am.oid = ic.relam
