@@ -909,7 +909,7 @@ const (
 	rowSecurityLabel  = rowSecurityHead + ", so pg_stats shows it no planner statistics for them whether they have any or not (row-level security does not apply to superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner; ANALYZE on the primary collects their statistics but does not show them to this role; their text columns count as having no statistics shown in pg_stats):\n"
 )
 
-var leftOutOfBloatLine = regexp.MustCompile(`(?m)^btree indexes left out of the bloat estimate because pg_stats shows this role no statistics for one of their columns, whether the column has any or not \(row-level security applies to the role on the table, or the role may not read the column\): (\d+), of which larger than 100MB by their page count in pg_class: (\d+)\nbloated btree indexes \(100MB or more wasted, postgres-mcp threshold\):$`)
+var leftOutOfBloatLine = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta("btree indexes left out of the bloat estimate because pg_stats shows this role no statistics for one of their columns or expressions (the table was not analyzed after the column or the index was created, row-level security applies to the role on the table, or the role may not read the column; only superusers and roles with the privileges of the table owner or of pg_read_all_data see the statistics of an index expression): ") + `(\d+)` + regexp.QuoteMeta(", of which larger than 100MB by their page count in pg_class: ") + `(\d+)\n` + regexp.QuoteMeta("bloated btree indexes (100MB or more wasted, postgres-mcp threshold):") + `$`)
 
 func TestIndexAdvisorsListApartTheTablesWhoseStatisticsRowSecurityHides(t *testing.T) {
 	setup := gateway(t)
@@ -984,9 +984,6 @@ func TestIndexHealthCountsTheIndexesWhoseStatisticsPgStatsHides(t *testing.T) {
 					t.Fatalf("as %s, the line on the indexes left out of the bloat estimate is not right before the bloated index list:\n%s", who, section)
 				}
 				continue
-			}
-			if who == "postgres" {
-				t.Fatalf("as postgres, from whom pg_stats hides nothing, index_health writes a line on indexes left out of the bloat estimate:\n%s", m[0])
 			}
 			if m[2] != "0" {
 				t.Fatalf("as %s, %s of the indexes left out of the bloat estimate are said to be larger than 100MB by their page count in pg_class, but no index of this cluster is that large:\n%s", who, m[2], m[0])

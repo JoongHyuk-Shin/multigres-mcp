@@ -130,36 +130,135 @@ CREATE INDEX split_ab ON %[1]s.split (a, b);
 GRANT USAGE ON SCHEMA %[1]s TO %[2]s;
 GRANT SELECT (a) ON %[1]s.split TO %[2]s;
 ANALYZE %[1]s.split`, schema, role))
-	estimated := func(url string) string {
-		t.Helper()
-		d, err := db.Open(db.Options{URL: url})
-		if err != nil {
-			t.Fatal(err)
+	roleURL := fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role)
+	if got := estimatedNames(bloatEstimates(t, roleURL, schema)); got != "split_a" {
+		t.Errorf("as %s, which may read column a alone, the bloat estimate covers %q, want split_a and not split_ab, whose column b pg_stats hides", role, got)
+	}
+	if got := estimatedNames(bloatEstimates(t, testenv.GatewayURL(), schema)); got != "split_a,split_ab" {
+		t.Errorf("as postgres, the bloat estimate covers %q, want split_a,split_ab", got)
+	}
+}
+
+func TestBloatEstimateReadsAnIndexExpressionFromTheIndexStatistics(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	schema := testenv.Schema(t, "bloatexpr")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.pairs (label text, a bigint, b bigint, doubled bigint) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.pairs SELECT repeat('x', 40) || g, g, g %% 100, g * 2 FROM generate_series(1, 20000) g;
+CREATE INDEX doubled_expression ON %[1]s.pairs ((a * 2));
+CREATE INDEX doubled_stored ON %[1]s.pairs (doubled);
+CREATE INDEX mixed_expression ON %[1]s.pairs (b, (a * 2));
+CREATE INDEX mixed_stored ON %[1]s.pairs (b, doubled);
+ANALYZE %[1]s.pairs`, schema))
+	estimates := bloatEstimates(t, testenv.GatewayURL(), schema)
+	for _, pair := range [][2]string{{"doubled_expression", "doubled_stored"}, {"mixed_expression", "mixed_stored"}} {
+		if got, want := estimates[pair[0]], estimates[pair[1]]; got == "" || got != want {
+			t.Errorf("as postgres, the bloat estimate of %s, which holds a * 2, is %q, want %q as for %s, which holds the same values stored in a column", pair[0], got, want, pair[1])
 		}
-		defer d.Close()
-		var names []string
-		_, err = d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
-			rows, err := rowsOf(ctx, tx, indexBloatQuery, 0)
-			for _, row := range rows {
-				if row["schema"] == schema {
-					names = append(names, fmt.Sprint(row["index"]))
-				}
-			}
-			return err
+	}
+}
+
+func TestBloatEstimateCountsTheColumnsOfAnInheritanceParentOnce(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	schema := testenv.Schema(t, "bloatinherit")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.parent (a bigint) WITH (autovacuum_enabled = off);
+CREATE TABLE %[1]s.child () INHERITS (%[1]s.parent) WITH (autovacuum_enabled = off);
+CREATE TABLE %[1]s.alone (a bigint) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.parent SELECT g FROM generate_series(1, 20000) g;
+INSERT INTO %[1]s.alone SELECT g FROM generate_series(1, 20000) g;
+CREATE INDEX parent_a ON %[1]s.parent (a);
+CREATE INDEX alone_a ON %[1]s.alone (a);
+ANALYZE %[1]s.parent; ANALYZE %[1]s.alone`, schema))
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_stats WHERE schemaname = $1 AND tablename = 'parent' AND inherited", schema) != 1 {
+		t.Fatalf("pg_stats has no statistics of %s.parent taken with its child, so this test does not reach them", schema)
+	}
+	estimates := bloatEstimates(t, testenv.GatewayURL(), schema)
+	if got, want := estimates["parent_a"], estimates["alone_a"]; got == "" || got != want {
+		t.Errorf("as postgres, the bloat estimate of parent_a, on a table with an inheritance child, is %q, want %q as for alone_a, which holds the same rows in a table without one", got, want)
+	}
+}
+
+func TestIndexesWithoutStatisticsAreLeftOutOfTheBloatEstimateAndCounted(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	schema := testenv.Schema(t, "bloatnostats")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.fresh (a int) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.fresh SELECT g FROM generate_series(1, 5000) g;
+CREATE INDEX fresh_a ON %[1]s.fresh (a);
+CREATE TABLE %[1]s.late (a int, b int) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.late SELECT g, g %% 100 FROM generate_series(1, 5000) g;
+ANALYZE %[1]s.late;
+ALTER TABLE %[1]s.late ADD COLUMN c int DEFAULT 1;
+CREATE INDEX late_a ON %[1]s.late (a);
+CREATE INDEX late_ac ON %[1]s.late (a, c);
+CREATE INDEX late_a_expression ON %[1]s.late (a, (b * 2));
+CREATE TABLE %[1]s.empty_parent (a int) WITH (autovacuum_enabled = off);
+CREATE TABLE %[1]s.filled_child () INHERITS (%[1]s.empty_parent) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.filled_child SELECT g FROM generate_series(1, 5000) g;
+CREATE INDEX empty_parent_a ON %[1]s.empty_parent (a)`, schema))
+	d, err := db.Open(db.Options{URL: testenv.GatewayURL()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	leftOut := func() int64 {
+		t.Helper()
+		var all, large int64
+		_, err := d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
+			return tx.QueryRow(ctx, bloatLeftOutQuery, 0).Scan(&all, &large)
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		sort.Strings(names)
-		return strings.Join(names, ",")
+		return all
 	}
-	roleURL := fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role)
-	if got := estimated(roleURL); got != "split_a" {
-		t.Errorf("as %s, which may read column a alone, the bloat estimate covers %q, want split_a and not split_ab, whose column b pg_stats hides", role, got)
+	countedBefore := leftOut()
+	if got := estimatedNames(bloatEstimates(t, testenv.GatewayURL(), schema)); got != "late_a" {
+		t.Errorf("as postgres, before the tables are analyzed again, the bloat estimate covers %q, want late_a alone, as fresh_a, late_ac and late_a_expression hold a column or an expression without statistics", got)
 	}
-	if got := estimated(testenv.GatewayURL()); got != "split_a,split_ab" {
-		t.Errorf("as postgres, the bloat estimate covers %q, want split_a,split_ab", got)
+	testenv.Exec(t, setup, fmt.Sprintf("ANALYZE %[1]s.fresh; ANALYZE %[1]s.late; ANALYZE %[1]s.empty_parent", schema))
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_stats WHERE schemaname = $1 AND tablename = 'empty_parent' AND inherited", schema) != 1 {
+		t.Fatalf("pg_stats has no statistics of %s.empty_parent taken with its child, so this test does not reach an index whose table has only those", schema)
 	}
+	if got := estimatedNames(bloatEstimates(t, testenv.GatewayURL(), schema)); got != "fresh_a,late_a,late_a_expression,late_ac" {
+		t.Errorf("as postgres, once the tables are analyzed, the bloat estimate covers %q, want fresh_a,late_a,late_a_expression,late_ac and not empty_parent_a, whose table has statistics only with its child", got)
+	}
+	if countedAfter := leftOut(); countedBefore-countedAfter != 3 {
+		t.Errorf("as postgres, analyzing the tables took the indexes left out of the bloat estimate from %d to %d, want 3 fewer for fresh_a, late_ac and late_a_expression, with empty_parent_a still left out", countedBefore, countedAfter)
+	}
+}
+
+func bloatEstimates(t *testing.T, url, schema string) map[string]string {
+	t.Helper()
+	d, err := db.Open(db.Options{URL: url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	estimates := map[string]string{}
+	_, err = d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
+		rows, err := rowsOf(ctx, tx, indexBloatQuery, 0)
+		for _, row := range rows {
+			if row["schema"] == schema {
+				estimates[fmt.Sprint(row["index"])] = fmt.Sprintf("%v bytes wasted of %v", row["bloat_bytes"], row["index_bytes"])
+			}
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return estimates
+}
+
+func estimatedNames(estimates map[string]string) string {
+	names := make([]string, 0, len(estimates))
+	for name := range estimates {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
 }
 
 func TestIndexesLeftOutOfTheBloatEstimateAreSizedByTheirPageCount(t *testing.T) {
@@ -169,8 +268,10 @@ func TestIndexesLeftOutOfTheBloatEstimateAreSizedByTheirPageCount(t *testing.T) 
 	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s'; EXCEPTION WHEN duplicate_object THEN NULL; END $$", role))
 	schema := testenv.Schema(t, "bloatsize")
 	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.grown (a int, b int) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.grown SELECT g, g FROM generate_series(1, 100) g;
 CREATE INDEX grown_ab ON %[1]s.grown (a, b);
-INSERT INTO %[1]s.grown SELECT g, g FROM generate_series(1, 20000) g;
+ANALYZE %[1]s.grown;
+INSERT INTO %[1]s.grown SELECT g, g FROM generate_series(101, 20000) g;
 GRANT USAGE ON SCHEMA %[1]s TO %[2]s;
 GRANT SELECT (a) ON %[1]s.grown TO %[2]s`, schema, role))
 	index := schema + ".grown_ab"

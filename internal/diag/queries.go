@@ -165,34 +165,34 @@ FROM pg_catalog.pg_stat_user_indexes ui
 JOIN pg_catalog.pg_index i ON ui.indexrelid = i.indexrelid
 WHERE NOT indisunique AND idx_scan <= $1
 ORDER BY pg_catalog.pg_relation_size(i.indexrelid) DESC, relname`
-	indexBloatQuery db.Query = `WITH btree_index_atts AS (
-    SELECT nspname, relname, reltuples, relpages, indrelid, relam,
-           pg_catalog.regexp_split_to_table(indkey::text, ' ')::smallint AS attnum, indexrelid AS index_oid
-    FROM pg_catalog.pg_index
-    JOIN pg_catalog.pg_class ON pg_class.oid = pg_index.indexrelid
-    JOIN pg_catalog.pg_namespace ON pg_namespace.oid = pg_class.relnamespace
-    JOIN pg_catalog.pg_am ON pg_class.relam = pg_am.oid
-    WHERE pg_am.amname = 'btree'
-      AND NOT EXISTS (
-          SELECT 1
-          FROM pg_catalog.unnest(pg_index.indkey::pg_catalog.int2[]) AS k(attnum)
-          WHERE k.attnum > 0
-            AND NOT pg_catalog.has_column_privilege(pg_index.indrelid, k.attnum, 'select'))
+	indexBloatQuery db.Query = `WITH btree_column_statistics AS (
+    SELECT i.indexrelid, s.null_frac, s.avg_width, s.attname IS NOT NULL AS shown
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+    CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, ord)
+    JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = CASE WHEN k.attnum = 0 THEN i.indexrelid ELSE i.indrelid END
+     AND a.attnum = CASE WHEN k.attnum = 0 THEN k.ord ELSE k.attnum END
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    LEFT JOIN pg_catalog.pg_stats s
+      ON s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = a.attname AND NOT s.inherited
+    WHERE am.amname = 'btree'
 ),
 index_item_sizes AS (
-    SELECT i.nspname, i.relname, i.reltuples, i.relpages, i.relam,
-           (pg_catalog.quote_ident(s.schemaname) || '.' || pg_catalog.quote_ident(s.tablename))::regclass AS starelid,
-           a.attrelid AS table_oid, index_oid,
+    SELECT n.nspname, ic.relname, ic.reltuples, ic.relpages, ic.relam, i.indrelid AS table_oid, i.indexrelid AS index_oid,
            pg_catalog.current_setting('block_size')::numeric AS bs,
            CASE WHEN pg_catalog.version() ~ 'mingw32' OR pg_catalog.version() ~ '64-bit' THEN 8 ELSE 4 END AS maxalign,
            24 AS pagehdr,
            CASE WHEN pg_catalog.max(coalesce(s.null_frac, 0)) = 0 THEN 2 ELSE 6 END AS index_tuple_hdr,
            pg_catalog.sum((1 - coalesce(s.null_frac, 0)) * coalesce(s.avg_width, 2048)) AS nulldatawidth
-    FROM pg_catalog.pg_attribute AS a
-    JOIN pg_catalog.pg_stats AS s ON (pg_catalog.quote_ident(s.schemaname) || '.' || pg_catalog.quote_ident(s.tablename))::regclass = a.attrelid AND s.attname = a.attname
-    JOIN btree_index_atts AS i ON i.indrelid = a.attrelid AND a.attnum = i.attnum
-    WHERE a.attnum > 0
-    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
+    FROM btree_column_statistics AS s
+    JOIN pg_catalog.pg_index AS i ON i.indexrelid = s.indexrelid
+    JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_namespace AS n ON n.oid = ic.relnamespace
+    GROUP BY 1, 2, 3, 4, 5, 6, 7
+    HAVING pg_catalog.bool_and(s.shown)
 ),
 index_aligned AS (
     SELECT maxalign, bs, nspname, relname AS index_name, reltuples, relpages, relam, table_oid, index_oid,
@@ -222,19 +222,25 @@ FROM raw_bloat rb
 JOIN pg_catalog.pg_index i ON i.indexrelid = rb.indexrelid
 WHERE wastedbytes >= $1
 ORDER BY wastedbytes DESC, index_name`
-	bloatLeftOutQuery db.Query = `SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE ic.relpages::bigint * pg_catalog.current_setting('block_size')::bigint > $1)
-FROM pg_catalog.pg_index i
-JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-JOIN pg_catalog.pg_am am ON am.oid = ic.relam
-JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = i.indexrelid
-WHERE am.amname = 'btree'
-  AND EXISTS (
-      SELECT 1
-      FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[]) AS k(attnum)
-      JOIN pg_catalog.pg_class AS t ON t.oid = i.indrelid
-      WHERE k.attnum > 0
-        AND NOT (pg_catalog.has_column_privilege(t.oid, k.attnum, 'select')
-                 AND (t.relrowsecurity = false OR NOT pg_catalog.row_security_active(t.oid))))`
+	bloatLeftOutQuery db.Query = `WITH btree_column_statistics AS (
+    SELECT i.indexrelid, s.null_frac, s.avg_width, s.attname IS NOT NULL AS shown
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+    CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, ord)
+    JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = CASE WHEN k.attnum = 0 THEN i.indexrelid ELSE i.indrelid END
+     AND a.attnum = CASE WHEN k.attnum = 0 THEN k.ord ELSE k.attnum END
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    LEFT JOIN pg_catalog.pg_stats s
+      ON s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = a.attname AND NOT s.inherited
+    WHERE am.amname = 'btree'
+)
+SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE ic.relpages::bigint * pg_catalog.current_setting('block_size')::bigint > $1)
+FROM (SELECT indexrelid FROM btree_column_statistics GROUP BY indexrelid HAVING NOT pg_catalog.bool_and(shown)) AS l
+JOIN pg_catalog.pg_class ic ON ic.oid = l.indexrelid
+JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
 
 	sequencesQuery db.Query = `WITH defaults AS (
     SELECT n.nspname AS table_schema, c.relname AS table, a.attname AS column,
