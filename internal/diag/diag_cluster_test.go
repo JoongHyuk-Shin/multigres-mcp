@@ -143,18 +143,30 @@ func TestBloatEstimateReadsAnIndexExpressionFromTheIndexStatistics(t *testing.T)
 	setup := testenv.Connect(t, testenv.GatewayURL())
 	defer setup.Close(context.Background())
 	schema := testenv.Schema(t, "bloatexpr")
+	twin := testenv.Schema(t, "bloattwin")
 	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.pairs (label text, a bigint, b bigint, doubled bigint) WITH (autovacuum_enabled = off);
 INSERT INTO %[1]s.pairs SELECT repeat('x', 40) || g, g, g %% 100, g * 2 FROM generate_series(1, 20000) g;
 CREATE INDEX doubled_expression ON %[1]s.pairs ((a * 2));
 CREATE INDEX doubled_stored ON %[1]s.pairs (doubled);
 CREATE INDEX mixed_expression ON %[1]s.pairs (b, (a * 2));
 CREATE INDEX mixed_stored ON %[1]s.pairs (b, doubled);
-ANALYZE %[1]s.pairs`, schema))
+CREATE INDEX doubled_included ON %[1]s.pairs (a) INCLUDE (doubled);
+CREATE INDEX doubled_keyed ON %[1]s.pairs (a, doubled);
+ANALYZE %[1]s.pairs;
+CREATE TABLE %[2]s.pairs (label text, a text, b text, doubled text) WITH (autovacuum_enabled = off);
+INSERT INTO %[2]s.pairs SELECT g, repeat('y', 60) || g, repeat('y', 60) || g, repeat('y', 60) || g FROM generate_series(1, 1000) g;
+ANALYZE %[2]s.pairs`, schema, twin))
 	estimates := bloatEstimates(t, testenv.GatewayURL(), schema)
 	for _, pair := range [][2]string{{"doubled_expression", "doubled_stored"}, {"mixed_expression", "mixed_stored"}} {
 		if got, want := estimates[pair[0]], estimates[pair[1]]; got == "" || got != want {
-			t.Errorf("as postgres, the bloat estimate of %s, which holds a * 2, is %q, want %q as for %s, which holds the same values stored in a column", pair[0], got, want, pair[1])
+			t.Errorf("as postgres, the bloat estimate of %s, which holds a * 2, is %q, want %q as for %s, which holds the same values stored in a column, with a table of the same name and wider columns in schema %s", pair[0], got, want, pair[1], twin)
 		}
+	}
+	if got, want := estimates["doubled_included"], estimates["doubled_keyed"]; got == "" || got != want {
+		t.Errorf("as postgres, the bloat estimate of doubled_included, which holds doubled as an INCLUDE column, is %q, want %q as for doubled_keyed, which holds it as a key column", got, want)
+	}
+	if got, want := estimates["doubled_stored"], "57344 bytes wasted of 466944"; got != want {
+		t.Errorf("as postgres, the bloat estimate of doubled_stored, which holds one bigint column of a table without inheritance children, is %q, want %q as 0.1.19 gave", got, want)
 	}
 }
 
@@ -186,6 +198,7 @@ func TestIndexesWithoutStatisticsAreLeftOutOfTheBloatEstimateAndCounted(t *testi
 	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.fresh (a int) WITH (autovacuum_enabled = off);
 INSERT INTO %[1]s.fresh SELECT g FROM generate_series(1, 5000) g;
 CREATE INDEX fresh_a ON %[1]s.fresh (a);
+CREATE INDEX fresh_hash ON %[1]s.fresh USING hash (a);
 CREATE TABLE %[1]s.late (a int, b int) WITH (autovacuum_enabled = off);
 INSERT INTO %[1]s.late SELECT g, g %% 100 FROM generate_series(1, 5000) g;
 ANALYZE %[1]s.late;
@@ -222,10 +235,10 @@ CREATE INDEX empty_parent_a ON %[1]s.empty_parent (a)`, schema))
 		t.Fatalf("pg_stats has no statistics of %s.empty_parent taken with its child, so this test does not reach an index whose table has only those", schema)
 	}
 	if got := estimatedNames(bloatEstimates(t, testenv.GatewayURL(), schema)); got != "fresh_a,late_a,late_a_expression,late_ac" {
-		t.Errorf("as postgres, once the tables are analyzed, the bloat estimate covers %q, want fresh_a,late_a,late_a_expression,late_ac and not empty_parent_a, whose table has statistics only with its child", got)
+		t.Errorf("as postgres, once the tables are analyzed, the bloat estimate covers %q, want fresh_a,late_a,late_a_expression,late_ac and neither empty_parent_a, whose table has statistics only with its child, nor the hash index fresh_hash", got)
 	}
 	if countedAfter := leftOut(); countedBefore-countedAfter != 3 {
-		t.Errorf("as postgres, analyzing the tables took the indexes left out of the bloat estimate from %d to %d, want 3 fewer for fresh_a, late_ac and late_a_expression, with empty_parent_a still left out", countedBefore, countedAfter)
+		t.Errorf("as postgres, analyzing the tables took the indexes left out of the bloat estimate from %d to %d, want 3 fewer for fresh_a, late_ac and late_a_expression, with empty_parent_a still left out and the hash index fresh_hash never counted", countedBefore, countedAfter)
 	}
 }
 
