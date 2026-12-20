@@ -283,6 +283,13 @@ CREATE SEQUENCE %[1]s.looped MAXVALUE 10 CYCLE;
 SELECT setval('%[1]s.looped', 9);
 CREATE TABLE %[1]s.parted (id serial, k int) PARTITION BY RANGE (k);
 CREATE TABLE %[1]s.parted_1 PARTITION OF %[1]s.parted FOR VALUES FROM (0) TO (10);
+CREATE TABLE %[1]s.pident (id int GENERATED ALWAYS AS IDENTITY, k int) PARTITION BY RANGE (k);
+CREATE TABLE %[1]s.pident_a PARTITION OF %[1]s.pident FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (k);
+CREATE TABLE %[1]s.pident_a_1 PARTITION OF %[1]s.pident_a FOR VALUES FROM (0) TO (10);
+CREATE TABLE %[1]s.pident_moved (k int, id int NOT NULL);
+ALTER TABLE %[1]s.pident ATTACH PARTITION %[1]s.pident_moved FOR VALUES FROM (100) TO (200);
+CREATE TABLE %[1]s.ibase (id int GENERATED ALWAYS AS IDENTITY);
+CREATE TABLE %[1]s.ichild (id int GENERATED ALWAYS AS IDENTITY) INHERITS (%[1]s.ibase);
 CREATE TABLE %[1]s.unused (id serial);
 CREATE SEQUENCE %[1]s.tiny;
 CREATE TABLE %[1]s.tiny_use (id smallint DEFAULT nextval('%[1]s.tiny'));
@@ -300,7 +307,8 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin")))
 	defer other.Close(context.Background())
 	testenv.Exec(t, other, "CREATE TEMP TABLE seq_temp (id serial)")
 
-	rows, lines := sequenceCheck(t, testenv.GatewayURL())
+	rows := sequenceRows(t, testenv.GatewayURL())
+	_, lines := sequenceCheck(t, testenv.GatewayURL())
 	got := map[string]map[string]any{}
 	for i, row := range rows {
 		if name, _ := row["sequence_schema"].(string); strings.HasPrefix(name, "pg_temp") {
@@ -344,6 +352,12 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin")))
 		{"looped <nil> <nil>", int64(1), int64(10), int64(9), share(9, 1, 10), true},
 		{"parted_id_seq parted id", int64(1), int64(intMax), nil, nil, false},
 		{"parted_id_seq parted_1 id", int64(1), int64(intMax), nil, nil, false},
+		{"pident_id_seq pident id", int64(1), int64(intMax), nil, nil, false},
+		{"pident_id_seq pident_a id", int64(1), int64(intMax), nil, nil, false},
+		{"pident_id_seq pident_a_1 id", int64(1), int64(intMax), nil, nil, false},
+		{"pident_id_seq pident_moved id", int64(1), int64(intMax), nil, nil, false},
+		{"ibase_id_seq ibase id", int64(1), int64(intMax), nil, nil, false},
+		{"ichild_id_seq ichild id", int64(1), int64(intMax), nil, nil, false},
 		{"unused_id_seq unused id", int64(1), int64(intMax), nil, nil, false},
 		{"tiny tiny_use id", int64(1), int64(32767), int64(30000), share(30000, 1, 32767), false},
 		{"sink sink_use id", int64(-1), int64(-2147483648), int64(-2000000000), share(-2000000000, -1, -2147483648), false},
@@ -395,7 +409,9 @@ GRANT USAGE ON SCHEMA %[1]s TO %[3]s;
 GRANT SELECT ON ALL TABLES IN SCHEMA %[1]s TO %[3]s;
 GRANT USAGE ON SEQUENCE %[1]s.shown_id_seq TO %[3]s`, schema, walled, role))
 
-	rows, lines := sequenceCheck(t, fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role))
+	roleURL := fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role)
+	rows := sequenceRows(t, roleURL)
+	_, lines := sequenceCheck(t, roleURL)
 	seen := map[string]map[string]any{}
 	for _, row := range rows {
 		seen[fmt.Sprintf("%v.%v", row["sequence_schema"], row["sequence"])] = row
@@ -427,6 +443,52 @@ GRANT USAGE ON SEQUENCE %[1]s.shown_id_seq TO %[3]s`, schema, walled, role))
 	}
 	if verdict := lines[len(lines)-1]; !strings.HasPrefix(verdict, "verdict: unknown (") {
 		t.Errorf("as %s, with kept_id_seq above 90%% of its values but hidden, the check ends with %q", role, verdict)
+	}
+}
+
+func TestSequenceCheckShowsTheMostUsedRowsAndCountsThemAll(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	schema := testenv.Schema(t, "seqmany")
+	var statements strings.Builder
+	for i := 1; i <= 22; i++ {
+		fmt.Fprintf(&statements, "CREATE SEQUENCE %[1]s.full_%[2]d MAXVALUE 100;\nSELECT setval('%[1]s.full_%[2]d', 95);\n", schema, i)
+	}
+	for i := 1; i <= 5; i++ {
+		fmt.Fprintf(&statements, "CREATE SEQUENCE %s.idle_%d;\n", schema, i)
+	}
+	testenv.Exec(t, setup, statements.String())
+
+	all := sequenceRows(t, testenv.GatewayURL())
+	shown, lines := sequenceCheck(t, testenv.GatewayURL())
+	if len(all) <= 20 {
+		t.Fatalf("%d sequence rows in the database, so this test does not reach the 20 rows the check shows", len(all))
+	}
+	if len(shown) != 20 {
+		t.Errorf("the check shows %d of %d rows, want the 20 most used", len(shown), len(all))
+	}
+	key := func(row map[string]any) string {
+		return fmt.Sprintf("%v.%v %v.%v.%v", row["sequence_schema"], row["sequence"], row["table_schema"], row["table"], row["column"])
+	}
+	for i := 0; i < len(shown) && i < len(all); i++ {
+		if key(shown[i]) != key(all[i]) {
+			t.Errorf("shown row %d is %s, want %s, the row of that rank in the full list ordered most used first", i, key(shown[i]), key(all[i]))
+		}
+	}
+	names := map[string]bool{}
+	for _, row := range all {
+		names[fmt.Sprintf("%v.%v", row["sequence_schema"], row["sequence"])] = true
+	}
+	text := strings.Join(lines, "\n")
+	if want := fmt.Sprintf("rows of sequences and the columns they fill: %d for %d sequences, the 20 most used shown", len(all), len(names)); !strings.Contains(text, want) {
+		t.Errorf("the check does not say %q:\n%s", want, text)
+	}
+	counted := regexp.MustCompile(`^verdict: warning \((\d+) sequences above 90%`).FindStringSubmatch(lines[len(lines)-1])
+	if counted == nil {
+		t.Fatalf("the check ends with %q, want a warning", lines[len(lines)-1])
+	}
+	if above, _ := strconv.Atoi(counted[1]); above < 22 {
+		t.Errorf("the warning counts %d sequences above 90%%, want at least the 22 of %s, which do not all fit in the rows shown", above, schema)
 	}
 }
 
@@ -467,6 +529,24 @@ func sequenceCheck(t *testing.T, url string) ([]map[string]any, []string) {
 		t.Fatalf("the sequence rows are a %T", sink.values[0])
 	}
 	return rows, sink.lines
+}
+
+func sequenceRows(t *testing.T, url string) []map[string]any {
+	t.Helper()
+	d, err := db.Open(db.Options{URL: url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var rows []map[string]any
+	_, err = d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
+		rows, err = rowsOf(ctx, tx, sequencesQuery)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("the sequence query failed: %v", err)
+	}
+	return rows
 }
 
 func bloatEstimates(t *testing.T, url, schema string) map[string]string {

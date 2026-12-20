@@ -9,6 +9,7 @@ const (
 	maxIndexScans       = 50
 	minIndexBloat       = 100 * 1024 * 1024
 	sequenceThreshold   = 0.9
+	maxSequenceRows     = 20
 )
 
 const (
@@ -242,15 +243,24 @@ FROM (SELECT indexrelid FROM btree_column_statistics GROUP BY indexrelid HAVING 
 JOIN pg_catalog.pg_class ic ON ic.oid = l.indexrelid
 JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
 
-	sequencesQuery db.Query = `WITH RECURSIVE value_columns AS (
+	sequencesQuery db.Query = `WITH RECURSIVE identity_columns AS (
+    SELECT d.objid AS seqid, d.refobjid AS relid, d.refobjsubid AS attnum
+    FROM pg_catalog.pg_depend d
+    WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'i'
+    UNION
+    SELECT ic.seqid, pa.attrelid, pa.attnum
+    FROM identity_columns ic
+    JOIN pg_catalog.pg_attribute ta ON ta.attrelid = ic.relid AND ta.attnum = ic.attnum
+    JOIN pg_catalog.pg_inherits i ON i.inhparent = ic.relid
+    JOIN pg_catalog.pg_class p ON p.oid = i.inhrelid AND p.relispartition
+    JOIN pg_catalog.pg_attribute pa ON pa.attrelid = p.oid AND pa.attname = ta.attname
+), value_columns AS (
     SELECT d.refobjid AS seqid, ad.adrelid AS relid, ad.adnum AS attnum
     FROM pg_catalog.pg_depend d
     JOIN pg_catalog.pg_attrdef ad ON ad.oid = d.objid
     WHERE d.classid = 'pg_catalog.pg_attrdef'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'n'
     UNION
-    SELECT d.objid, d.refobjid, d.refobjsubid
-    FROM pg_catalog.pg_depend d
-    WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'i'
+    SELECT seqid, relid, attnum FROM identity_columns
 ), column_types AS (
     SELECT v.seqid, v.relid, v.attnum, a.atttypid AS typid
     FROM value_columns v

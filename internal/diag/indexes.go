@@ -159,9 +159,14 @@ func sequences(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
 	}
 	above, hidden, total := sequenceCounts(rows)
 	if hidden > 0 {
-		sink.Line("sequences whose last value this role may not read: %d of %d; Postgres shows the last value of a sequence only to roles with SELECT or USAGE on it, as superusers, its owner and members of pg_read_all_data have, so these show readable false and a null last_value and fraction_used below", hidden, total)
+		sink.Line("sequences whose last value this role may not read: %d of %d; Postgres shows the last value of a sequence only to roles with SELECT or USAGE on it, as superusers, its owner and members of pg_read_all_data have, so their rows have readable false and a null last_value and fraction_used", hidden, total)
 	}
-	sink.JSON("sequences, each with every column that takes its values through a default or as an identity column (none if no column does), most used first: limit_value is the last value nextval gives before it stops, the sequence's maximum (its minimum if it counts down) or the end of the column type's range if nearer, and fraction_used is the share of the values from start_value to limit_value used up to last_value; a cycle sequence starts over instead of stopping", rows)
+	shown := rows
+	if len(rows) > maxSequenceRows {
+		shown = rows[:maxSequenceRows]
+		sink.Line("rows of sequences and the columns they fill: %d for %d sequences, the %d most used shown below", len(rows), total, maxSequenceRows)
+	}
+	sink.JSON(fmt.Sprintf("up to %d rows, most used first, one for each sequence and each column that takes its values from it through a default or as an identity column (one with no table and column for a sequence no column takes values from): limit_value is the last value nextval gives before it stops, the sequence's maximum (its minimum if it counts down) or the end of the column type's range if nearer, and fraction_used is the share of the values from start_value to limit_value used up to last_value; a cycle sequence starts over instead of stopping", maxSequenceRows), shown)
 	sink.Line("verdict: %s", sequenceVerdict(above, hidden))
 	return nil
 }
