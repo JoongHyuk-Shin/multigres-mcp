@@ -5,7 +5,10 @@ package diag
 import (
 	"context"
 	"fmt"
+	"math"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -240,6 +243,230 @@ CREATE INDEX empty_parent_a ON %[1]s.empty_parent (a)`, schema))
 	if countedAfter := leftOut(); countedBefore-countedAfter != 3 {
 		t.Errorf("as postgres, analyzing the tables took the indexes left out of the bloat estimate from %d to %d, want 3 fewer for fresh_a, late_ac and late_a_expression, with empty_parent_a still left out and the hash index fresh_hash never counted", countedBefore, countedAfter)
 	}
+}
+
+func TestSequenceRowsCoverEverySequenceUpToItsLimit(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	schema := testenv.Schema(t, "seqlimits")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.ident (id int GENERATED ALWAYS AS IDENTITY, v int);
+SELECT setval(pg_get_serial_sequence('%[1]s.ident', 'id'), 2000000000);
+CREATE TABLE %[1]s.widened (id serial, v int);
+ALTER TABLE %[1]s.widened ALTER COLUMN id TYPE bigint;
+SELECT setval('%[1]s.widened_id_seq', 2000000000);
+CREATE SEQUENCE %[1]s.capped MAXVALUE 1000;
+CREATE TABLE %[1]s.capped_use (id int DEFAULT nextval('%[1]s.capped'), code text DEFAULT 'C-' || nextval('%[1]s.capped'));
+SELECT setval('%[1]s.capped', 950);
+CREATE SEQUENCE %[1]s.down INCREMENT -1 MINVALUE -1000 MAXVALUE -1;
+CREATE TABLE %[1]s.down_use (id int DEFAULT nextval('%[1]s.down'));
+SELECT setval('%[1]s.down', -950);
+CREATE SEQUENCE %[1]s.wide;
+CREATE TABLE %[1]s.narrow (id int DEFAULT nextval('%[1]s.wide'));
+SELECT setval('%[1]s.wide', 2000000000);
+CREATE DOMAIN %[1]s.small_id AS int;
+CREATE DOMAIN %[1]s.smaller_id AS %[1]s.small_id CHECK (VALUE > 0);
+CREATE SEQUENCE %[1]s.domained;
+CREATE TABLE %[1]s.domained_use (id %[1]s.smaller_id DEFAULT nextval('%[1]s.domained'));
+SELECT setval('%[1]s.domained', 2000000000);
+CREATE SEQUENCE %[1]s.from_min AS int MINVALUE -2147483648 START -2147483648;
+CREATE TABLE %[1]s.from_min_use (id int DEFAULT nextval('%[1]s.from_min'));
+SELECT setval('%[1]s.from_min', 1900000000);
+CREATE SEQUENCE %[1]s.edge START 2147483647;
+CREATE TABLE %[1]s.edge_use (id int DEFAULT nextval('%[1]s.edge'));
+SELECT nextval('%[1]s.edge');
+CREATE SEQUENCE %[1]s.outside START 3000000000;
+CREATE TABLE %[1]s.outside_use (id int DEFAULT nextval('%[1]s.outside'));
+SELECT nextval('%[1]s.outside');
+CREATE SEQUENCE %[1]s.alone MAXVALUE 100;
+SELECT setval('%[1]s.alone', 99);
+CREATE SEQUENCE %[1]s.looped MAXVALUE 10 CYCLE;
+SELECT setval('%[1]s.looped', 9);
+CREATE TABLE %[1]s.parted (id serial, k int) PARTITION BY RANGE (k);
+CREATE TABLE %[1]s.parted_1 PARTITION OF %[1]s.parted FOR VALUES FROM (0) TO (10);
+CREATE TABLE %[1]s.unused (id serial);
+CREATE SEQUENCE %[1]s.tiny;
+CREATE TABLE %[1]s.tiny_use (id smallint DEFAULT nextval('%[1]s.tiny'));
+SELECT setval('%[1]s.tiny', 30000);
+CREATE SEQUENCE %[1]s.sink INCREMENT -1 MINVALUE -3000000000 MAXVALUE -1;
+CREATE TABLE %[1]s.sink_use (id int DEFAULT nextval('%[1]s.sink'));
+SELECT setval('%[1]s.sink', -2000000000);
+CREATE SEQUENCE %[1]s.spare START 2147483647;
+CREATE TABLE %[1]s.spare_use (id int DEFAULT nextval('%[1]s.spare'));
+CREATE SEQUENCE %[1]s.huge MINVALUE -9223372036854775808 START -9223372036854775808;
+SELECT setval('%[1]s.huge', 0);
+CREATE SEQUENCE %[2]s.capped;
+SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin")))
+	other := testenv.Connect(t, testenv.NodeURL(testenv.PrimaryPort(t)))
+	defer other.Close(context.Background())
+	testenv.Exec(t, other, "CREATE TEMP TABLE seq_temp (id serial)")
+
+	rows, lines := sequenceCheck(t, testenv.GatewayURL())
+	got := map[string]map[string]any{}
+	for i, row := range rows {
+		if name, _ := row["sequence_schema"].(string); strings.HasPrefix(name, "pg_temp") {
+			t.Errorf("a row of a sequence in another session's temporary schema, whose last value Postgres does not show: %v", row)
+		}
+		if i > 0 {
+			previous, isPrevious := rows[i-1]["fraction_used"].(float64)
+			current, isCurrent := row["fraction_used"].(float64)
+			if (!isPrevious && isCurrent) || (isPrevious && isCurrent && current > previous) {
+				t.Errorf("row %d (fraction_used %v) follows a row with fraction_used %v, want the most used first and null last", i, row["fraction_used"], rows[i-1]["fraction_used"])
+			}
+		}
+		if row["sequence_schema"] != schema {
+			continue
+		}
+		key := fmt.Sprintf("%v %v %v", row["sequence"], row["table"], row["column"])
+		if _, twice := got[key]; twice {
+			t.Errorf("two rows %q (sequence, table, column): %v and %v", key, got[key], row)
+		}
+		got[key] = row
+	}
+	const intMax = 2147483647
+	share := func(last, start, limit float64) float64 { return (last - start) / (limit - start) }
+	want := []struct {
+		key                string
+		start, limit, last any
+		used               any
+		cycle              bool
+	}{
+		{"ident_id_seq ident id", int64(1), int64(intMax), int64(2000000000), share(2000000000, 1, intMax), false},
+		{"widened_id_seq widened id", int64(1), int64(intMax), int64(2000000000), share(2000000000, 1, intMax), false},
+		{"capped capped_use id", int64(1), int64(1000), int64(950), share(950, 1, 1000), false},
+		{"capped capped_use code", int64(1), int64(1000), int64(950), share(950, 1, 1000), false},
+		{"down down_use id", int64(-1), int64(-1000), int64(-950), share(-950, -1, -1000), false},
+		{"wide narrow id", int64(1), int64(intMax), int64(2000000000), share(2000000000, 1, intMax), false},
+		{"domained domained_use id", int64(1), int64(intMax), int64(2000000000), share(2000000000, 1, intMax), false},
+		{"from_min from_min_use id", int64(-2147483648), int64(intMax), int64(1900000000), share(1900000000, -2147483648, intMax), false},
+		{"edge edge_use id", int64(2147483647), int64(2147483647), int64(2147483647), 1.0, false},
+		{"outside outside_use id", int64(3000000000), int64(intMax), int64(3000000000), 1.0, false},
+		{"alone <nil> <nil>", int64(1), int64(100), int64(99), share(99, 1, 100), false},
+		{"looped <nil> <nil>", int64(1), int64(10), int64(9), share(9, 1, 10), true},
+		{"parted_id_seq parted id", int64(1), int64(intMax), nil, nil, false},
+		{"parted_id_seq parted_1 id", int64(1), int64(intMax), nil, nil, false},
+		{"unused_id_seq unused id", int64(1), int64(intMax), nil, nil, false},
+		{"tiny tiny_use id", int64(1), int64(32767), int64(30000), share(30000, 1, 32767), false},
+		{"sink sink_use id", int64(-1), int64(-2147483648), int64(-2000000000), share(-2000000000, -1, -2147483648), false},
+		{"spare spare_use id", int64(intMax), int64(intMax), nil, nil, false},
+		{"huge <nil> <nil>", int64(math.MinInt64), int64(math.MaxInt64), int64(0), 0.5, false},
+	}
+	if len(got) != len(want) {
+		t.Errorf("as postgres, %d rows for the sequences of %s, want %d:\n%v", len(got), schema, len(want), got)
+	}
+	for _, w := range want {
+		row, ok := got[w.key]
+		if !ok {
+			t.Errorf("as postgres, no row %q (sequence, table, column)", w.key)
+			continue
+		}
+		if row["start_value"] != w.start || row["limit_value"] != w.limit || row["last_value"] != w.last || row["cycle"] != w.cycle || row["readable"] != true {
+			t.Errorf("row %q: start_value %v, limit_value %v, last_value %v, cycle %v, readable %v; want %v, %v, %v, %v, true", w.key, row["start_value"], row["limit_value"], row["last_value"], row["cycle"], row["readable"], w.start, w.limit, w.last, w.cycle)
+		}
+		used, isFloat := row["fraction_used"].(float64)
+		if w.used == nil {
+			if row["fraction_used"] != nil {
+				t.Errorf("row %q: fraction_used %v for a sequence never used, want null", w.key, row["fraction_used"])
+			}
+		} else if want := w.used.(float64); !isFloat || math.Abs(used-want) > 1e-12 {
+			t.Errorf("row %q: fraction_used %v, want %v, the share of the values from start_value to limit_value up to last_value", w.key, row["fraction_used"], want)
+		}
+	}
+	if verdict := lines[len(lines)-1]; !strings.HasPrefix(verdict, "verdict: warning (") {
+		t.Errorf("as postgres, with sequences of %s above 90%% of their values, the check ends with %q", schema, verdict)
+	}
+}
+
+func TestSequenceCheckCountsTheSequencesHiddenFromTheRole(t *testing.T) {
+	const role = "mcp_colonly"
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s'; EXCEPTION WHEN duplicate_object THEN NULL; END $$", role))
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND (rolsuper OR pg_catalog.pg_has_role(oid, 'pg_read_all_data', 'USAGE'))", role) != 0 {
+		t.Fatalf("%s may read every sequence, so this test does not reach a sequence whose last value is hidden", role)
+	}
+	schema := testenv.Schema(t, "seqrole")
+	walled := testenv.Schema(t, "seqwalled")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.shown (id serial);
+SELECT setval('%[1]s.shown_id_seq', 5);
+CREATE TABLE %[1]s.kept (id serial);
+SELECT setval('%[1]s.kept_id_seq', 2000000000);
+CREATE TABLE %[2]s.walled (id serial);
+GRANT USAGE ON SCHEMA %[1]s TO %[3]s;
+GRANT SELECT ON ALL TABLES IN SCHEMA %[1]s TO %[3]s;
+GRANT USAGE ON SEQUENCE %[1]s.shown_id_seq TO %[3]s`, schema, walled, role))
+
+	rows, lines := sequenceCheck(t, fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role))
+	seen := map[string]map[string]any{}
+	for _, row := range rows {
+		seen[fmt.Sprintf("%v.%v", row["sequence_schema"], row["sequence"])] = row
+	}
+	for name, want := range map[string]struct {
+		readable bool
+		last     any
+	}{
+		schema + ".shown_id_seq":  {true, int64(5)},
+		schema + ".kept_id_seq":   {false, nil},
+		walled + ".walled_id_seq": {false, nil},
+	} {
+		row, ok := seen[name]
+		if !ok {
+			t.Errorf("as %s, no row for %s", role, name)
+			continue
+		}
+		if row["readable"] != want.readable || row["last_value"] != want.last {
+			t.Errorf("as %s, %s: readable %v, last_value %v; want %v, %v", role, name, row["readable"], row["last_value"], want.readable, want.last)
+		}
+	}
+	text := strings.Join(lines, "\n")
+	counted := regexp.MustCompile(`sequences whose last value this role may not read: (\d+) of (\d+);`).FindStringSubmatch(text)
+	if counted == nil {
+		t.Fatalf("as %s, the check does not count the sequences whose last value it may not read:\n%s", role, text)
+	}
+	if hidden, _ := strconv.Atoi(counted[1]); hidden < 2 {
+		t.Errorf("as %s, %d sequences counted as hidden, want at least kept_id_seq and walled_id_seq", role, hidden)
+	}
+	if verdict := lines[len(lines)-1]; !strings.HasPrefix(verdict, "verdict: unknown (") {
+		t.Errorf("as %s, with kept_id_seq above 90%% of its values but hidden, the check ends with %q", role, verdict)
+	}
+}
+
+type capturedSink struct {
+	lines  []string
+	values []any
+}
+
+func (s *capturedSink) Line(format string, args ...any) bool {
+	s.lines = append(s.lines, fmt.Sprintf(format, args...))
+	return true
+}
+
+func (s *capturedSink) JSON(label string, value any) bool {
+	s.values = append(s.values, value)
+	return true
+}
+
+func sequenceCheck(t *testing.T, url string) ([]map[string]any, []string) {
+	t.Helper()
+	d, err := db.Open(db.Options{URL: url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	sink := &capturedSink{}
+	_, err = d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
+		return sequences(ctx, tx, sink, Callbacks{})
+	})
+	if err != nil {
+		t.Fatalf("the sequence check failed: %v", err)
+	}
+	if len(sink.values) != 1 || len(sink.lines) == 0 {
+		t.Fatalf("the sequence check gave %d row lists and %d lines, want one list and a verdict", len(sink.values), len(sink.lines))
+	}
+	rows, ok := sink.values[0].([]map[string]any)
+	if !ok {
+		t.Fatalf("the sequence rows are a %T", sink.values[0])
+	}
+	return rows, sink.lines
 }
 
 func bloatEstimates(t *testing.T, url, schema string) map[string]string {

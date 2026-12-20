@@ -242,26 +242,52 @@ FROM (SELECT indexrelid FROM btree_column_statistics GROUP BY indexrelid HAVING 
 JOIN pg_catalog.pg_class ic ON ic.oid = l.indexrelid
 JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
 
-	sequencesQuery db.Query = `WITH defaults AS (
-    SELECT n.nspname AS table_schema, c.relname AS table, a.attname AS column,
+	sequencesQuery db.Query = `WITH RECURSIVE value_columns AS (
+    SELECT d.refobjid AS seqid, ad.adrelid AS relid, ad.adnum AS attnum
+    FROM pg_catalog.pg_depend d
+    JOIN pg_catalog.pg_attrdef ad ON ad.oid = d.objid
+    WHERE d.classid = 'pg_catalog.pg_attrdef'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'n'
+    UNION
+    SELECT d.objid, d.refobjid, d.refobjsubid
+    FROM pg_catalog.pg_depend d
+    WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'i'
+), column_types AS (
+    SELECT v.seqid, v.relid, v.attnum, a.atttypid AS typid
+    FROM value_columns v
+    JOIN pg_catalog.pg_attribute a ON a.attrelid = v.relid AND a.attnum = v.attnum
+    UNION
+    SELECT c.seqid, c.relid, c.attnum, ty.typbasetype
+    FROM column_types c
+    JOIN pg_catalog.pg_type ty ON ty.oid = c.typid
+), sequence_columns AS (
+    SELECT seqid, relid, attnum,
+           pg_catalog.min(CASE typid WHEN 'pg_catalog.int2'::regtype THEN -32768 WHEN 'pg_catalog.int4'::regtype THEN -2147483648 END) AS type_min,
+           pg_catalog.max(CASE typid WHEN 'pg_catalog.int2'::regtype THEN 32767 WHEN 'pg_catalog.int4'::regtype THEN 2147483647 END) AS type_max
+    FROM column_types
+    GROUP BY seqid, relid, attnum
+), sequence_rows AS (
+    SELECT tn.nspname AS table_schema, t.relname AS table, a.attname AS column,
            pg_catalog.format_type(a.atttypid, a.atttypmod) AS column_type,
-           (pg_catalog.regexp_match(pg_catalog.pg_get_expr(d.adbin, d.adrelid), 'nextval\(\(?''([^'']+)'''))[1] AS sequence_text
-    FROM pg_catalog.pg_attribute a
-    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    JOIN pg_catalog.pg_attrdef d ON (a.attrelid, a.attnum) = (d.adrelid, d.adnum)
-    WHERE NOT a.attisdropped AND a.attnum > 0
-      AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval%'
-      AND n.nspname NOT LIKE 'pg\_temp\_%'
+           sn.nspname AS sequence_schema, sc.relname AS sequence, s.seqstart AS start_value,
+           CASE WHEN s.seqincrement > 0 THEN least(s.seqmax, c.type_max) ELSE greatest(s.seqmin, c.type_min) END AS limit_value,
+           s.seqincrement AS increment, s.seqcycle AS cycle,
+           pg_catalog.has_sequence_privilege(sc.oid, 'SELECT,USAGE') AS readable, ps.last_value
+    FROM pg_catalog.pg_class sc
+    JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
+    JOIN pg_catalog.pg_sequence s ON s.seqrelid = sc.oid
+    LEFT JOIN pg_catalog.pg_sequences ps ON ps.schemaname = sn.nspname AND ps.sequencename = sc.relname
+    LEFT JOIN sequence_columns c ON c.seqid = sc.oid
+    LEFT JOIN pg_catalog.pg_class t ON t.oid = c.relid
+    LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+    LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.relid AND a.attnum = c.attnum
+    WHERE sc.relkind = 'S' AND NOT pg_catalog.pg_is_other_temp_schema(sn.oid)
 )
-SELECT d.table_schema, d.table, d.column, d.column_type, s.schemaname AS sequence_schema, s.sequencename AS sequence,
-       pg_catalog.has_sequence_privilege(sc.oid, 'SELECT') AS readable, s.last_value,
-       (s.last_value::float8 / CASE d.column_type WHEN 'smallint' THEN 32767 WHEN 'integer' THEN 2147483647 ELSE 9223372036854775807 END) AS fraction_used
-FROM defaults d
-JOIN pg_catalog.pg_class sc ON sc.oid = d.sequence_text::regclass
-JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
-JOIN pg_catalog.pg_sequences s ON s.schemaname = sn.nspname AND s.sequencename = sc.relname
-ORDER BY fraction_used DESC NULLS LAST, 1, 2, 3`
+SELECT table_schema, "table", "column", column_type, sequence_schema, sequence, start_value, limit_value, cycle, readable, last_value,
+       (CASE WHEN last_value IS NULL THEN NULL
+             WHEN (increment > 0 AND limit_value <= start_value) OR (increment < 0 AND limit_value >= start_value) THEN 1
+             ELSE (last_value::numeric - start_value) / (limit_value::numeric - start_value) END)::float8 AS fraction_used
+FROM sequence_rows
+ORDER BY fraction_used DESC NULLS LAST, sequence_schema, sequence, table_schema, "table", "column"`
 
 	nodeRoleQuery        db.Query = `SELECT pg_catalog.pg_is_in_recovery()`
 	latestPromotionQuery db.Query = `SELECT coordinator_term, leader_id, created_at FROM multigres.rule_history WHERE event_type = 'promotion' ORDER BY coordinator_term DESC, leader_subterm DESC LIMIT 1`

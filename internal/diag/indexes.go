@@ -153,20 +153,42 @@ func sameText(a, b *string) bool {
 }
 
 func sequences(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
-	rows, err := show(ctx, tx, sink, "sequences used by column defaults, most used first (limit is the column type's maximum, as in postgres-mcp)", sequencesQuery)
+	rows, err := rowsOf(ctx, tx, sequencesQuery)
 	if err != nil {
 		return err
 	}
-	danger := 0
+	above, hidden, total := sequenceCounts(rows)
+	if hidden > 0 {
+		sink.Line("sequences whose last value this role may not read: %d of %d; Postgres shows the last value of a sequence only to roles with SELECT or USAGE on it, as superusers, its owner and members of pg_read_all_data have, so these show readable false and a null last_value and fraction_used below", hidden, total)
+	}
+	sink.JSON("sequences, each with every column that takes its values through a default or as an identity column (none if no column does), most used first: limit_value is the last value nextval gives before it stops, the sequence's maximum (its minimum if it counts down) or the end of the column type's range if nearer, and fraction_used is the share of the values from start_value to limit_value used up to last_value; a cycle sequence starts over instead of stopping", rows)
+	sink.Line("verdict: %s", sequenceVerdict(above, hidden))
+	return nil
+}
+
+func sequenceCounts(rows []map[string]any) (above, hidden, total int) {
+	seen, over := map[[2]any]bool{}, map[[2]any]bool{}
 	for _, row := range rows {
+		name := [2]any{row["sequence_schema"], row["sequence"]}
+		if !seen[name] {
+			seen[name] = true
+			if readable, _ := row["readable"].(bool); !readable {
+				hidden++
+			}
+		}
 		if used, ok := row["fraction_used"].(float64); ok && used > sequenceThreshold {
-			danger++
+			over[name] = true
 		}
 	}
-	if danger > 0 {
-		sink.Line("verdict: warning (%d sequences above 90%% of the column type's maximum, postgres-mcp threshold)", danger)
-	} else {
-		sink.Line("verdict: healthy (postgres-mcp threshold 90%%)")
+	return len(over), hidden, len(seen)
+}
+
+func sequenceVerdict(above, hidden int) string {
+	switch {
+	case above > 0:
+		return fmt.Sprintf("warning (%d sequences above 90%% of the values from their start to their limit, postgres-mcp threshold)", above)
+	case hidden > 0:
+		return fmt.Sprintf("unknown (this role may not read the last value of %d sequences, so this check cannot rule out the postgres-mcp threshold of 90%%)", hidden)
 	}
-	return nil
+	return "healthy (postgres-mcp threshold 90%)"
 }

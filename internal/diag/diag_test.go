@@ -22,6 +22,45 @@ func TestActivityVerdictCountsHiddenSessionsAsIdleInTransaction(t *testing.T) {
 	}
 }
 
+func TestSequenceVerdictDoesNotCallHiddenSequencesHealthy(t *testing.T) {
+	for _, c := range []struct {
+		above, hidden int
+		want          string
+	}{
+		{0, 0, "healthy (postgres-mcp threshold 90%)"},
+		{1, 0, "warning (1 sequences above 90% of the values from their start to their limit, postgres-mcp threshold)"},
+		{2, 3, "warning (2 sequences above 90% of the values from their start to their limit, postgres-mcp threshold)"},
+		{0, 1, "unknown (this role may not read the last value of 1 sequences, so this check cannot rule out the postgres-mcp threshold of 90%)"},
+		{0, 4, "unknown (this role may not read the last value of 4 sequences, so this check cannot rule out the postgres-mcp threshold of 90%)"},
+	} {
+		if got := sequenceVerdict(c.above, c.hidden); got != c.want {
+			t.Errorf("%d sequences above the threshold, %d hidden: verdict %q, want %q", c.above, c.hidden, got, c.want)
+		}
+	}
+}
+
+func TestSequenceCountsCountEachSequenceOnce(t *testing.T) {
+	row := func(schema, name string, readable bool, used any) map[string]any {
+		return map[string]any{"sequence_schema": schema, "sequence": name, "readable": readable, "fraction_used": used}
+	}
+	rows := []map[string]any{
+		row("s", "parted", true, 0.95),
+		row("s", "parted", true, 0.95),
+		row("t", "parted", true, 0.91),
+		row("s", "shared", true, 0.5),
+		row("s", "shared", true, 0.95),
+		row("s", "edge", true, 0.9),
+		row("s", "low", true, 0.5),
+		row("s", "unused", true, nil),
+		row("s", "kept", false, nil),
+		row("s", "kept", false, nil),
+	}
+	above, hidden, total := sequenceCounts(rows)
+	if above != 3 || hidden != 1 || total != 7 {
+		t.Errorf("sequence counts: %d above 90%%, %d hidden, %d in all; want 3 above (s.parted, t.parted, s.shared), 1 hidden (s.kept) and 7 in all, each sequence counted once by schema and name whatever the number of its rows", above, hidden, total)
+	}
+}
+
 func TestIndexVerdictCountsTheIndexesLeftOutOfTheBloatEstimate(t *testing.T) {
 	for _, c := range []struct {
 		found          bool
