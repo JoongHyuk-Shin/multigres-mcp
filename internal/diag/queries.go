@@ -254,6 +254,14 @@ JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
     JOIN pg_catalog.pg_inherits i ON i.inhparent = ic.relid
     JOIN pg_catalog.pg_class p ON p.oid = i.inhrelid AND p.relispartition
     JOIN pg_catalog.pg_attribute pa ON pa.attrelid = p.oid AND pa.attname = ta.attname
+), text_names AS (
+    SELECT ad.adrelid AS relid, ad.adnum AS attnum, pg_catalog.replace(m.captured[1], '''''', '''') AS name
+    FROM pg_catalog.pg_attrdef ad
+    CROSS JOIN LATERAL pg_catalog.regexp_matches(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), 'nextval\(\(''((?:[^'']|'''')*)''::text\)::regclass\)', 'g') AS m(captured)
+), named_columns AS (
+    SELECT relid, attnum, CASE WHEN name ~ '^\s*(?:"(?:[^"]|"")+"|(?:[A-Za-z_]|[^\x01-\x7f])(?:[A-Za-z0-9_$]|[^\x01-\x7f])*)(?:\s*\.\s*(?:"(?:[^"]|"")+"|(?:[A-Za-z_]|[^\x01-\x7f])(?:[A-Za-z0-9_$]|[^\x01-\x7f])*))*\s*$'
+                               THEN pg_catalog.parse_ident(name)::name[] END AS parts
+    FROM text_names
 ), value_columns AS (
     SELECT d.refobjid AS seqid, ad.adrelid AS relid, ad.adnum AS attnum
     FROM pg_catalog.pg_depend d
@@ -261,6 +269,19 @@ JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
     WHERE d.classid = 'pg_catalog.pg_attrdef'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'n'
     UNION
     SELECT seqid, relid, attnum FROM identity_columns
+    UNION
+    SELECT found.oid, n.relid, n.attnum
+    FROM named_columns n
+    CROSS JOIN LATERAL (
+        SELECT sc.oid
+        FROM pg_catalog.pg_class sc
+        JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
+        LEFT JOIN pg_catalog.unnest(pg_catalog.current_schemas(true)) WITH ORDINALITY AS path(nspname, position) ON path.nspname = sn.nspname
+        WHERE sc.relname = n.parts[pg_catalog.cardinality(n.parts)]
+          AND CASE pg_catalog.cardinality(n.parts) WHEN 1 THEN path.position IS NOT NULL WHEN 2 THEN sn.nspname = n.parts[1] ELSE false END
+        ORDER BY path.position
+        LIMIT 1
+    ) found
 ), column_types AS (
     SELECT v.seqid, v.relid, v.attnum, a.atttypid AS typid
     FROM value_columns v
@@ -279,7 +300,9 @@ JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
     SELECT tn.nspname AS table_schema, t.relname AS table, a.attname AS column,
            pg_catalog.format_type(a.atttypid, a.atttypmod) AS column_type,
            sn.nspname AS sequence_schema, sc.relname AS sequence, s.seqstart AS start_value,
-           CASE WHEN s.seqincrement > 0 THEN least(s.seqmax, c.type_max) ELSE greatest(s.seqmin, c.type_min) END AS limit_value,
+           (coalesce(ps.last_value, s.seqstart)::numeric
+            + pg_catalog.floor((CASE WHEN s.seqincrement > 0 THEN least(s.seqmax, c.type_max) ELSE greatest(s.seqmin, c.type_min) END
+                                - coalesce(ps.last_value, s.seqstart)::numeric) / s.seqincrement) * s.seqincrement)::bigint AS limit_value,
            s.seqincrement AS increment, s.seqcycle AS cycle,
            pg_catalog.has_sequence_privilege(sc.oid, 'SELECT,USAGE') AS readable, ps.last_value
     FROM pg_catalog.pg_class sc

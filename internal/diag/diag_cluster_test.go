@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -301,8 +302,35 @@ CREATE SEQUENCE %[1]s.spare START 2147483647;
 CREATE TABLE %[1]s.spare_use (id int DEFAULT nextval('%[1]s.spare'));
 CREATE SEQUENCE %[1]s.huge MINVALUE -9223372036854775808 START -9223372036854775808;
 SELECT setval('%[1]s.huge', 0);
+CREATE SEQUENCE %[1]s.step50 INCREMENT 50 MAXVALUE 100;
+CREATE TABLE %[1]s.step50_use (id int DEFAULT nextval('%[1]s.step50'));
+INSERT INTO %[1]s.step50_use DEFAULT VALUES;
+INSERT INTO %[1]s.step50_use DEFAULT VALUES;
+CREATE SEQUENCE %[1]s.step10 INCREMENT 10 MAXVALUE 100;
+SELECT setval('%[1]s.step10', 95);
+CREATE SEQUENCE %[1]s.drop7 INCREMENT -7 MINVALUE -100 MAXVALUE -1;
+SELECT setval('%[1]s.drop7', -92);
+CREATE SEQUENCE %[1]s.step10big INCREMENT 10;
+CREATE TABLE %[1]s.step10big_use (id int DEFAULT nextval('%[1]s.step10big'));
+SELECT setval('%[1]s.step10big', 2147483641);
+CREATE SEQUENCE %[1]s.named;
+CREATE SEQUENCE %[1]s."Odd.Name";
+CREATE SEQUENCE public.%[3]s;
+CREATE SEQUENCE %[1]s."it's";
+CREATE SEQUENCE %[1]s.%[4]s;
+CREATE SEQUENCE %[1]s.first;
+CREATE SEQUENCE %[1]s.second;
+CREATE TABLE %[1]s.named_use (id bigint DEFAULT nextval('%[1]s.named'::text), odd int DEFAULT nextval('%[1]s."Odd.Name"'::text), bare int DEFAULT nextval('%[3]s'::text), broken int DEFAULT nextval('"unclosed'::text),
+    quoted int DEFAULT nextval('%[1]s."it''s"'::text), long int DEFAULT nextval('%[1]s.%[4]s'::text), pair bigint DEFAULT nextval('%[1]s.first'::text) + nextval('%[1]s.second'::text), lost int DEFAULT nextval('named'::text));
+CREATE SEQUENCE %[1]s.past10 INCREMENT 10;
+CREATE TABLE %[1]s.past10_use (id int DEFAULT nextval('%[1]s.past10'));
+SELECT setval('%[1]s.past10', 2147483651);
+SELECT setval('%[1]s.named', 40);
+SELECT setval('%[1]s."Odd.Name"', 30000);
+SELECT setval('public.%[3]s', 12);
 CREATE SEQUENCE %[2]s.capped;
-SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin")))
+SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin"), schema+"_bare", strings.Repeat("l", 70)))
+	defer testenv.Exec(t, setup, fmt.Sprintf("DROP SEQUENCE public.%s", schema+"_bare"))
 	other := testenv.Connect(t, testenv.NodeURL(testenv.PrimaryPort(t)))
 	defer other.Close(context.Background())
 	testenv.Exec(t, other, "CREATE TEMP TABLE seq_temp (id serial)")
@@ -310,7 +338,11 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin")))
 	rows := sequenceRows(t, testenv.GatewayURL())
 	_, lines := sequenceCheck(t, testenv.GatewayURL())
 	got := map[string]map[string]any{}
+	bare := map[string]any{}
 	for i, row := range rows {
+		if row["sequence_schema"] == "public" && row["sequence"] == schema+"_bare" {
+			bare = row
+		}
 		if name, _ := row["sequence_schema"].(string); strings.HasPrefix(name, "pg_temp") {
 			t.Errorf("a row of a sequence in another session's temporary schema, whose last value Postgres does not show: %v", row)
 		}
@@ -363,6 +395,20 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin")))
 		{"sink sink_use id", int64(-1), int64(-2147483648), int64(-2000000000), share(-2000000000, -1, -2147483648), false},
 		{"spare spare_use id", int64(intMax), int64(intMax), nil, nil, false},
 		{"huge <nil> <nil>", int64(math.MinInt64), int64(math.MaxInt64), int64(0), 0.5, false},
+		{"step50 step50_use id", int64(1), int64(51), int64(51), 1.0, false},
+		{"step10 <nil> <nil>", int64(1), int64(95), int64(95), 1.0, false},
+		{"drop7 <nil> <nil>", int64(-1), int64(-99), int64(-92), share(-92, -1, -99), false},
+		{"step10big step10big_use id", int64(1), int64(2147483641), int64(2147483641), 1.0, false},
+		{"named named_use id", int64(1), int64(math.MaxInt64), int64(40), share(40, 1, math.MaxInt64), false},
+		{"Odd.Name named_use odd", int64(1), int64(intMax), int64(30000), share(30000, 1, intMax), false},
+		{"it's named_use quoted", int64(1), int64(intMax), nil, nil, false},
+		{strings.Repeat("l", 63) + " named_use long", int64(1), int64(intMax), nil, nil, false},
+		{"first named_use pair", int64(1), int64(math.MaxInt64), nil, nil, false},
+		{"second named_use pair", int64(1), int64(math.MaxInt64), nil, nil, false},
+		{"past10 past10_use id", int64(1), int64(2147483641), int64(2147483651), share(2147483651, 1, 2147483641), false},
+	}
+	if bare["table_schema"] != schema || bare["table"] != "named_use" || bare["column"] != "bare" || bare["limit_value"] != int64(intMax) {
+		t.Errorf("as postgres, the row of public.%s, which named_use.bare names as text without a schema and the search path finds: %v, want the column %s.named_use.bare and limit_value %d", schema+"_bare", bare, schema, intMax)
 	}
 	if len(got) != len(want) {
 		t.Errorf("as postgres, %d rows for the sequences of %s, want %d:\n%v", len(got), schema, len(want), got)
@@ -387,6 +433,41 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin")))
 	}
 	if verdict := lines[len(lines)-1]; !strings.HasPrefix(verdict, "verdict: warning (") {
 		t.Errorf("as postgres, with sequences of %s above 90%% of their values, the check ends with %q", schema, verdict)
+	}
+}
+
+func TestSequenceRowsFindATextNameWithoutSchemaAsTheSearchPathDoes(t *testing.T) {
+	setup := testenv.Connect(t, testenv.GatewayURL())
+	defer setup.Close(context.Background())
+	role := testenv.Schema(t, "seqpath")
+	data := testenv.Schema(t, "seqpathdata")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s';
+GRANT USAGE ON SCHEMA %[1]s TO %[1]s;
+CREATE SEQUENCE %[1]s.%[1]s_twin;
+CREATE SEQUENCE public.%[1]s_twin;
+CREATE TABLE %[1]s.%[1]s_kind (id int);
+CREATE SEQUENCE public.%[1]s_kind;
+CREATE TABLE %[2]s.uses (twin bigint DEFAULT nextval('%[1]s_twin'::text), kind bigint DEFAULT nextval('%[1]s_kind'::text))`, role, data))
+	t.Cleanup(func() {
+		teardown := testenv.Connect(t, testenv.GatewayURL())
+		defer teardown.Close(context.Background())
+		testenv.Exec(t, teardown, fmt.Sprintf("DROP SEQUENCE public.%[1]s_twin, public.%[1]s_kind; DROP OWNED BY %[1]s; DROP ROLE %[1]s", role))
+	})
+
+	rows := sequenceRows(t, fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role))
+	got := map[string]string{}
+	for _, row := range rows {
+		if name, _ := row["sequence"].(string); strings.HasPrefix(name, role) {
+			got[fmt.Sprintf("%v.%v", row["sequence_schema"], name)] += fmt.Sprintf("[%v.%v.%v]", row["table_schema"], row["table"], row["column"])
+		}
+	}
+	want := map[string]string{
+		role + "." + role + "_twin": fmt.Sprintf("[%s.uses.twin]", data),
+		"public." + role + "_twin":  "[<nil>.<nil>.<nil>]",
+		"public." + role + "_kind":  "[<nil>.<nil>.<nil>]",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("as %[1]s, whose search path is pg_catalog, %[1]s, public, the columns of the sequences named %[1]s_twin and %[1]s_kind: %v, want %v (uses.twin takes its values from the first of the two sequences named in the search path, and uses.kind from none, as INSERT finds the table %[1]s.%[1]s_kind first and fails)", role, got, want)
 	}
 }
 
