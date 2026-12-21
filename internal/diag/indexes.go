@@ -159,14 +159,14 @@ func sequences(ctx context.Context, tx *db.Tx, sink Sink, _ Callbacks) error {
 	}
 	above, hidden, total := sequenceCounts(rows)
 	if hidden > 0 {
-		sink.Line("sequences whose last value this role may not read: %d of %d; Postgres shows the last value of a sequence only to roles with SELECT or USAGE on it, as superusers, its owner and roles with the privileges of pg_read_all_data have, so their rows have readable false and a null last_value and fraction_used", hidden, total)
+		sink.Line("sequences whose last value this role may not read: %d of %d; Postgres shows the last value of a sequence only to roles with SELECT or USAGE on it, as superusers and roles with the privileges of pg_read_all_data have, and its owner unless it revoked them, so their rows have readable false and a null last_value and fraction_used", hidden, total)
 	}
 	shown := rows
 	if len(rows) > maxSequenceRows {
 		shown = rows[:maxSequenceRows]
 		sink.Line("rows of sequences and the columns they fill: %d for %d sequences, the %d most used shown below", len(rows), total, maxSequenceRows)
 	}
-	sink.JSON(fmt.Sprintf("up to %d rows, most used first, one for each sequence and each column that takes its values from it through a default of its own or as an identity column (one with no table and column for a sequence no such column takes values from): limit_value is the last value the column can take from it, counted in steps of the increment from last_value (from start_value when last_value is null): the last one before nextval passes the sequence's maximum (its minimum if it counts down) or, for a smallint or integer column or a domain over one, before the INSERT fails at the end of its range, and fraction_used is the share of the values from start_value to limit_value used up to last_value; a cycle sequence starts over instead of stopping", maxSequenceRows), shown)
+	sink.JSON(fmt.Sprintf("up to %d rows, most used first, one for each sequence and each column that takes its values from it through a default of its own or as an identity column (one with no table and column for a sequence no such column takes values from): limit_value is counted in steps of the increment from last_value, or from start_value when last_value is null, as for a sequence never used or set back by setval with is_called false or by RESTART: the last such value before nextval passes the sequence's maximum (its minimum if it counts down) or, for a smallint or integer column or a domain over one, before the INSERT fails at the end of its range, so with a last_value it is the last value the column can take from it; fraction_used is the share of the values from start_value to limit_value used up to last_value; a cycle sequence starts over instead of stopping", maxSequenceRows), shown)
 	sink.Line("verdict: %s", sequenceVerdict(above, hidden))
 	return nil
 }

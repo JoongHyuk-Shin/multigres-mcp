@@ -257,7 +257,7 @@ JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
 ), text_names AS (
     SELECT ad.adrelid AS relid, ad.adnum AS attnum, pg_catalog.replace(m.captured[1], '''''', '''') AS name
     FROM pg_catalog.pg_attrdef ad
-    CROSS JOIN LATERAL pg_catalog.regexp_matches(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), 'nextval\(\(''((?:[^'']|'''')*)''::text\)::regclass\)', 'g') AS m(captured)
+    CROSS JOIN LATERAL pg_catalog.regexp_matches(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), 'nextval\(\(+''((?:[^'']|'''')*)''(?:::(?:text|character varying)\)*)+::regclass\)', 'g') AS m(captured)
 ), named_columns AS (
     SELECT relid, attnum, CASE WHEN name ~ '^\s*(?:"(?:[^"]|"")+"|(?:[A-Za-z_]|[^\x01-\x7f])(?:[A-Za-z0-9_$]|[^\x01-\x7f])*)(?:\s*\.\s*(?:"(?:[^"]|"")+"|(?:[A-Za-z_]|[^\x01-\x7f])(?:[A-Za-z0-9_$]|[^\x01-\x7f])*))*\s*$'
                                THEN pg_catalog.parse_ident(name)::name[] END AS parts

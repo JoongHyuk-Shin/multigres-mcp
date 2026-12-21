@@ -321,9 +321,12 @@ CREATE SEQUENCE %[1]s.%[4]s;
 CREATE SEQUENCE %[1]s.first;
 CREATE SEQUENCE %[1]s.second;
 CREATE SEQUENCE %[1]s.three;
+CREATE SEQUENCE %[1]s.vchar;
+CREATE SEQUENCE %[1]s.vchain;
 CREATE TABLE %[1]s.named_use (id bigint DEFAULT nextval('%[1]s.named'::text), odd int DEFAULT nextval('%[1]s."Odd.Name"'::text), bare int DEFAULT nextval('%[3]s'::text), broken int DEFAULT nextval('"unclosed'::text),
     quoted int DEFAULT nextval('%[1]s."it''s"'::text), long int DEFAULT nextval('%[1]s.%[4]s'::text), pair bigint DEFAULT nextval('%[1]s.first'::text) + nextval('%[1]s.second'::text), lost int DEFAULT nextval('named'::text),
-    three int DEFAULT nextval('postgres.%[1]s.three'::text), elsewhere int DEFAULT nextval('otherdb.%[1]s.three'::text));
+    three int DEFAULT nextval('postgres.%[1]s.three'::text), elsewhere int DEFAULT nextval('otherdb.%[1]s.three'::text),
+    vchar int DEFAULT nextval('%[1]s.vchar'::varchar), vchain int DEFAULT nextval('%[1]s.vchain'::text::varchar));
 CREATE SEQUENCE %[1]s.past10 INCREMENT 10;
 CREATE TABLE %[1]s.past10_use (id int DEFAULT nextval('%[1]s.past10'));
 SELECT setval('%[1]s.past10', 2147483651);
@@ -408,6 +411,8 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin"), schema+
 		{"first named_use pair", int64(1), int64(math.MaxInt64), nil, nil, false},
 		{"second named_use pair", int64(1), int64(math.MaxInt64), nil, nil, false},
 		{"three named_use three", int64(1), int64(intMax), nil, nil, false},
+		{"vchar named_use vchar", int64(1), int64(intMax), nil, nil, false},
+		{"vchain named_use vchain", int64(1), int64(intMax), nil, nil, false},
 		{"past10 past10_use id", int64(1), int64(2147483641), int64(2147483651), share(2147483651, 1, 2147483641), false},
 	}
 	if bare["table_schema"] != schema || bare["table"] != "named_use" || bare["column"] != "bare" || bare["limit_value"] != int64(intMax) {
