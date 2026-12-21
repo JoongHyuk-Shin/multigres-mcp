@@ -278,7 +278,7 @@ JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
         JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
         LEFT JOIN pg_catalog.unnest(pg_catalog.current_schemas(true)) WITH ORDINALITY AS path(nspname, position) ON path.nspname = sn.nspname
         WHERE sc.relname = n.parts[pg_catalog.cardinality(n.parts)]
-          AND CASE pg_catalog.cardinality(n.parts) WHEN 1 THEN path.position IS NOT NULL WHEN 2 THEN sn.nspname = n.parts[1] ELSE false END
+          AND CASE pg_catalog.cardinality(n.parts) WHEN 1 THEN path.position IS NOT NULL WHEN 2 THEN sn.nspname = n.parts[1] WHEN 3 THEN n.parts[1] = pg_catalog.current_database() AND sn.nspname = n.parts[2] ELSE false END
         ORDER BY path.position
         LIMIT 1
     ) found

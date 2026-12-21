@@ -320,8 +320,10 @@ CREATE SEQUENCE %[1]s."it's";
 CREATE SEQUENCE %[1]s.%[4]s;
 CREATE SEQUENCE %[1]s.first;
 CREATE SEQUENCE %[1]s.second;
+CREATE SEQUENCE %[1]s.three;
 CREATE TABLE %[1]s.named_use (id bigint DEFAULT nextval('%[1]s.named'::text), odd int DEFAULT nextval('%[1]s."Odd.Name"'::text), bare int DEFAULT nextval('%[3]s'::text), broken int DEFAULT nextval('"unclosed'::text),
-    quoted int DEFAULT nextval('%[1]s."it''s"'::text), long int DEFAULT nextval('%[1]s.%[4]s'::text), pair bigint DEFAULT nextval('%[1]s.first'::text) + nextval('%[1]s.second'::text), lost int DEFAULT nextval('named'::text));
+    quoted int DEFAULT nextval('%[1]s."it''s"'::text), long int DEFAULT nextval('%[1]s.%[4]s'::text), pair bigint DEFAULT nextval('%[1]s.first'::text) + nextval('%[1]s.second'::text), lost int DEFAULT nextval('named'::text),
+    three int DEFAULT nextval('postgres.%[1]s.three'::text), elsewhere int DEFAULT nextval('otherdb.%[1]s.three'::text));
 CREATE SEQUENCE %[1]s.past10 INCREMENT 10;
 CREATE TABLE %[1]s.past10_use (id int DEFAULT nextval('%[1]s.past10'));
 SELECT setval('%[1]s.past10', 2147483651);
@@ -405,6 +407,7 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin"), schema+
 		{strings.Repeat("l", 63) + " named_use long", int64(1), int64(intMax), nil, nil, false},
 		{"first named_use pair", int64(1), int64(math.MaxInt64), nil, nil, false},
 		{"second named_use pair", int64(1), int64(math.MaxInt64), nil, nil, false},
+		{"three named_use three", int64(1), int64(intMax), nil, nil, false},
 		{"past10 past10_use id", int64(1), int64(2147483641), int64(2147483651), share(2147483651, 1, 2147483641), false},
 	}
 	if bare["table_schema"] != schema || bare["table"] != "named_use" || bare["column"] != "bare" || bare["limit_value"] != int64(intMax) {
@@ -439,9 +442,12 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin"), schema+
 func TestSequenceRowsFindATextNameWithoutSchemaAsTheSearchPathDoes(t *testing.T) {
 	setup := testenv.Connect(t, testenv.GatewayURL())
 	defer setup.Close(context.Background())
-	role := testenv.Schema(t, "seqpath")
+	const role = "mcp_seqpath"
 	data := testenv.Schema(t, "seqpathdata")
-	testenv.Exec(t, setup, fmt.Sprintf(`CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s';
+	testenv.Exec(t, setup, fmt.Sprintf(`DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s'; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DROP SCHEMA IF EXISTS %[1]s CASCADE;
+DROP SEQUENCE IF EXISTS public.%[1]s_twin, public.%[1]s_kind;
+CREATE SCHEMA %[1]s;
 GRANT USAGE ON SCHEMA %[1]s TO %[1]s;
 CREATE SEQUENCE %[1]s.%[1]s_twin;
 CREATE SEQUENCE public.%[1]s_twin;
@@ -451,7 +457,7 @@ CREATE TABLE %[2]s.uses (twin bigint DEFAULT nextval('%[1]s_twin'::text), kind b
 	t.Cleanup(func() {
 		teardown := testenv.Connect(t, testenv.GatewayURL())
 		defer teardown.Close(context.Background())
-		testenv.Exec(t, teardown, fmt.Sprintf("DROP SEQUENCE public.%[1]s_twin, public.%[1]s_kind; DROP OWNED BY %[1]s; DROP ROLE %[1]s", role))
+		testenv.Exec(t, teardown, fmt.Sprintf("DROP SCHEMA %[1]s CASCADE; DROP SEQUENCE public.%[1]s_twin, public.%[1]s_kind", role))
 	})
 
 	rows := sequenceRows(t, fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role))
