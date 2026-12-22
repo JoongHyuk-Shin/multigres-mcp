@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -909,6 +910,8 @@ const (
 	rowSecurityLabel  = rowSecurityHead + ", so pg_stats shows it no planner statistics for them whether they have any or not (row-level security does not apply to superusers, roles with BYPASSRLS and, unless the table forces row security, roles with the privileges of the table owner; ANALYZE on the primary collects their statistics but does not show them to this role; their text columns count as having no statistics shown in pg_stats):\n"
 )
 
+var skipReasonLine = regexp.MustCompile(`"reason": "([^"]*)"`)
+
 var leftOutOfBloatLine = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta("btree indexes left out of the bloat estimate because pg_stats shows this role no statistics of the table's own rows for one of their columns or expressions (such as when the table was not analyzed after the column or the index was created or had no rows of its own when it was, the column's statistics target is 0, row-level security applies to the role on the table, or the role may not read the column; only superusers and roles with the privileges of the table owner or of pg_read_all_data see the statistics of an index expression): ") + `(\d+)` + regexp.QuoteMeta(", of which larger than 100MB by their page count in pg_class: ") + `(\d+)\n` + regexp.QuoteMeta("bloated btree indexes (100MB or more wasted, postgres-mcp threshold):") + `$`)
 
 func TestIndexAdvisorsListApartTheTablesWhoseStatisticsRowSecurityHides(t *testing.T) {
@@ -955,6 +958,91 @@ INSERT INTO %[1]s.fresh_orders SELECT g, g %% 1000 FROM generate_series(1, 20000
 	if strings.Contains(superBoth, rowSecurityHead) {
 		t.Fatalf("as postgres, to which row-level security does not apply, the advisor lists a table among those whose row-level security applies to the role:\n%.4000s", superBoth)
 	}
+}
+
+func TestIndexAdvisorsGoOnPastTablesTheRoleMayNotUse(t *testing.T) {
+	setup := gateway(t)
+	testenv.Exec(t, setup, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %[1]s LOGIN PASSWORD '%[1]s'; EXCEPTION WHEN duplicate_object THEN NULL; END $$", columnRole))
+	open, walled := testenv.Schema(t, "advopen"), testenv.Schema(t, "advwalled")
+	onPath, offPath := open+"_visible", open+"_walled"
+	t.Cleanup(func() {
+		teardown := testenv.Connect(t, testenv.GatewayURL())
+		defer teardown.Close(context.Background())
+		testenv.Exec(t, teardown, "DROP TABLE IF EXISTS public."+onPath)
+	})
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE TABLE %[1]s.orders (id int, customer_id int) WITH (autovacuum_enabled = off);
+CREATE TABLE %[1]s.locked (LIKE %[1]s.orders) WITH (autovacuum_enabled = off);
+CREATE TABLE %[1]s.locked_rows (LIKE %[1]s.orders) WITH (autovacuum_enabled = off);
+CREATE TABLE %[1]s.fresh (LIKE %[1]s.orders) WITH (autovacuum_enabled = off);
+CREATE TABLE %[1]s.guarded (LIKE %[1]s.orders) WITH (autovacuum_enabled = off);
+CREATE TABLE public.%[3]s (LIKE %[1]s.orders) WITH (autovacuum_enabled = off);
+CREATE TABLE %[1]s.%[3]s (id int, region_id int) WITH (autovacuum_enabled = off);
+CREATE TABLE %[2]s.orders (id int, region_id int) WITH (autovacuum_enabled = off);
+CREATE TABLE %[2]s.%[4]s (LIKE %[1]s.orders) WITH (autovacuum_enabled = off);
+INSERT INTO %[1]s.orders SELECT g, g %% 1000 FROM generate_series(1, 20000) g;
+INSERT INTO %[1]s.locked TABLE %[1]s.orders;
+INSERT INTO %[1]s.locked_rows TABLE %[1]s.orders;
+INSERT INTO %[1]s.fresh TABLE %[1]s.orders;
+INSERT INTO %[1]s.guarded TABLE %[1]s.orders;
+INSERT INTO public.%[3]s TABLE %[1]s.orders;
+INSERT INTO %[1]s.%[3]s TABLE %[1]s.orders;
+INSERT INTO %[2]s.orders TABLE %[1]s.orders;
+INSERT INTO %[2]s.%[4]s TABLE %[1]s.orders;
+ALTER TABLE %[1]s.locked_rows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE %[1]s.guarded ENABLE ROW LEVEL SECURITY;
+CREATE POLICY everyone ON %[1]s.guarded USING (true);
+GRANT USAGE ON SCHEMA %[1]s TO %[5]s;
+GRANT SELECT ON %[1]s.orders, %[1]s.fresh, %[1]s.guarded, public.%[3]s, %[1]s.%[3]s, %[2]s.orders, %[2]s.%[4]s TO %[5]s;
+ANALYZE %[1]s.orders; ANALYZE %[1]s.locked; ANALYZE %[1]s.locked_rows; ANALYZE public.%[3]s; ANALYZE %[1]s.%[3]s; ANALYZE %[2]s.orders; ANALYZE %[2]s.%[4]s`, open, walled, onPath, offPath, columnRole))
+	if testenv.Count(t, setup, "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = $1 AND (rolsuper OR rolbypassrls OR pg_catalog.has_schema_privilege(oid, $2, 'USAGE') OR pg_catalog.has_table_privilege(oid, $3, 'SELECT'))", columnRole, walled, open+".locked") != 0 {
+		t.Fatalf("%s may use schema %s or read %s.locked, so this test does not reach a table the role may not use", columnRole, walled, open)
+	}
+	cfg := clusterConfig(config.Restricted)
+	cfg.DatabaseURL = gatewayURLAs(columnRole, columnRole, 15432)
+	asRole := newHarness(t, cfg)
+	ask := func(from ...string) string {
+		queries := make([]string, len(from))
+		for i, table := range from {
+			column := "customer_id"
+			if table == walled+".orders" || table == open+"."+onPath {
+				column = "region_id"
+			}
+			queries[i] = fmt.Sprintf("SELECT * FROM %s WHERE %s = 42", table, column)
+		}
+		return asRole.mustCall("analyze_query_indexes", queryIndexesInput{Queries: queries})
+	}
+	listed := func(label, table string) string {
+		return label + "[\n  \"" + table + "\"\n]\n"
+	}
+	wantReasons := func(result string, want ...string) {
+		t.Helper()
+		_, skipped, _ := strings.Cut(result, "skipped queries:\n")
+		skipped, _, _ = strings.Cut(skipped, "\n]\n")
+		var got []string
+		for _, m := range skipReasonLine.FindAllStringSubmatch(skipped, -1) {
+			got = append(got, m[1])
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("the skipped queries give the reasons %q, want %q:\n%s", got, want, result)
+		}
+	}
+	noSchema := "EXPLAIN failed: permission denied for schema " + walled + " (SQLSTATE 42501)"
+	noTable := "EXPLAIN failed: permission denied for table %s (SQLSTATE 42501)"
+
+	mixed := ask(walled+".orders", open+".orders", open+".locked", open+".locked_rows", open+".fresh", open+".guarded", onPath, open+"."+onPath, offPath)
+	mustContain(t, mixed,
+		"queries analyzed: 5, skipped: 4, candidate indexes: 4\n"+listed(noStatisticsLabel, open+".fresh")+listed(rowSecurityLabel, open+".guarded")+"skipped queries")
+	wantReasons(mixed, "reads no ordinary user table", noSchema, fmt.Sprintf(noTable, "locked"), fmt.Sprintf(noTable, "locked_rows"))
+
+	for from, table := range map[string]string{open + ".orders": open + ".orders", onPath: "public." + onPath, open + "." + onPath: open + "." + onPath} {
+		advised := ask(walled+".orders", from)
+		mustContain(t, advised, "queries analyzed: 1, skipped: 1, candidate indexes: 1\nskipped queries", "recommended indexes", `"table": "`+table+`"`)
+		wantReasons(advised, noSchema)
+	}
+
+	none := ask(walled+".orders", open+".locked", open+".locked_rows")
+	mustContain(t, none, "queries analyzed: 0, skipped: 3, candidate indexes: 0\nskipped queries", "no recommendation: no query was analyzed\n")
+	wantReasons(none, noSchema, fmt.Sprintf(noTable, "locked"), fmt.Sprintf(noTable, "locked_rows"))
 }
 
 func TestIndexHealthCountsTheIndexesWhoseStatisticsPgStatsHides(t *testing.T) {

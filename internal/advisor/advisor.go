@@ -137,12 +137,12 @@ func Recommend(ctx context.Context, tx *db.Tx, queries []Query, opts Options) (*
 	if err != nil {
 		return nil, err
 	}
-	analysis.NoStatistics, analysis.HiddenStatistics = withoutStatistics(parsed, tables, columns)
 	before, err := s.baseline(ctx, parsed, analysis, opts.Describe)
 	if err != nil {
 		return nil, err
 	}
 	analysis.Analyzed = len(s.queries)
+	analysis.NoStatistics, analysis.HiddenStatistics = withoutStatistics(s.queries, tables, columns)
 	if len(s.queries) == 0 {
 		analysis.NoRecommendation = "no query was analyzed"
 		return analysis, nil

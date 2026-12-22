@@ -15,7 +15,7 @@ const (
        c.relrowsecurity AND pg_catalog.row_security_active(c.oid)
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE c.oid = pg_catalog.to_regclass($1)`
+WHERE c.relname = $2 AND (n.nspname = $1 OR $1 = '' AND pg_catalog.pg_table_is_visible(c.oid))`
 	columnsQuery db.Query = `SELECT a.attrelid, a.attname,
        t.typname IN ('text', 'varchar', 'bpchar') AND (t.typname = 'text' OR a.atttypmod < 0 OR a.atttypmod - 4 > $2),
        s.avg_width
@@ -122,12 +122,8 @@ func resolve(ctx context.Context, tx *db.Tx, rels []relation) (map[relation]tabl
 		if _, done := tables[rel]; done {
 			continue
 		}
-		parts := []string{rel.name}
-		if rel.schema != "" {
-			parts = []string{rel.schema, rel.name}
-		}
 		var found table
-		err := tx.QueryRow(ctx, relationQuery, pgx.Identifier(parts).Sanitize()).Scan(&found.oid, &found.schema, &found.name, &found.ordinary, &found.rowSecurity)
+		err := tx.QueryRow(ctx, relationQuery, rel.schema, rel.name).Scan(&found.oid, &found.schema, &found.name, &found.ordinary, &found.rowSecurity)
 		if err == pgx.ErrNoRows {
 			tables[rel] = table{}
 			continue
