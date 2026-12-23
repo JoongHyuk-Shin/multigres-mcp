@@ -3,7 +3,7 @@
   "name": "io.github.JoongHyuk-Shin/multigres-mcp",
   "title": "Multigres",
   "description": "Postgres diagnostics and cluster operations for Multigres clusters.",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "repository": {
     "url": "https://github.com/JoongHyuk-Shin/multigres-mcp",
     "source": "github"
@@ -11,8 +11,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/JoongHyuk-Shin/multigres-mcp/releases/download/v0.1.22/multigres-mcp-0.1.22.mcpb",
-      "fileSha256": "cf6c6987958aa81f1bfc52414aea0e9592014d3794b4de3f01a9afeed43315d5",
+      "identifier": "https://github.com/JoongHyuk-Shin/multigres-mcp/releases/download/v0.1.23/multigres-mcp-0.1.23.mcpb",
+      "fileSha256": "783847e957fdcc1060ae5b380c3b374984e5e68dd8bb2c8c4c554b9cc12fb338",
       "transport": {
         "type": "stdio"
       },
