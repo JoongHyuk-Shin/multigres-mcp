@@ -345,6 +345,13 @@ CREATE SEQUENCE %[1]s.rewound MINVALUE 1 MAXVALUE 2000 START 1000;
 SELECT setval('%[1]s.rewound', 5, false);
 CREATE SEQUENCE %[1]s.skewed INCREMENT 10 MAXVALUE 100;
 SELECT setval('%[1]s.skewed', 85, false);
+CREATE SEQUENCE %[1]s.offbeat INCREMENT 10 MAXVALUE 100;
+SELECT setval('%[1]s.offbeat', 95, false);
+CREATE SEQUENCE %[1]s.offdown INCREMENT -10 MINVALUE -100 MAXVALUE -1;
+SELECT setval('%[1]s.offdown', -95, false);
+CREATE SEQUENCE %[1]s.strode INCREMENT 1000000000000000000 MAXVALUE 9000000000000000000;
+SELECT setval('%[1]s.strode', 7000000000000000000);
+CREATE SEQUENCE %[1]s.leap INCREMENT 4611686018427387904;
 CREATE SEQUENCE %[1]s.sunk INCREMENT -1 MINVALUE -1000 MAXVALUE -1;
 SELECT setval('%[1]s.sunk', -991, false);
 CREATE SEQUENCE %[1]s.unstarted START 3000000000;
@@ -451,7 +458,11 @@ CREATE FOREIGN TABLE %[1]s.issued_foreign (id %[1]s.issued_id) SERVER %[1]s_serv
 		{"setback <nil> <nil>", int64(1), int64(1000), nil, int64(999), 0.998, false},
 		{"restarted <nil> <nil>", int64(1), int64(1000), nil, int64(961), 0.96, false},
 		{"rewound <nil> <nil>", int64(1000), int64(2000), nil, int64(5), 0.0, false},
-		{"skewed <nil> <nil>", int64(1), int64(95), nil, int64(85), 0.8, false},
+		{"skewed <nil> <nil>", int64(1), int64(95), nil, int64(85), 9.0 / 11, false},
+		{"offbeat <nil> <nil>", int64(1), int64(95), nil, int64(95), 10.0 / 11, false},
+		{"offdown <nil> <nil>", int64(-1), int64(-95), nil, int64(-95), 10.0 / 11, false},
+		{"strode <nil> <nil>", int64(1), int64(9000000000000000000), int64(7000000000000000000), nil, 7.0 / 9, false},
+		{"leap <nil> <nil>", int64(1), int64(4611686018427387905), nil, int64(1), 0.0, false},
 		{"sunk <nil> <nil>", int64(-1), int64(-1000), nil, int64(-991), 0.99, false},
 		{"unstarted unstarted_use id", int64(3000000000), int64(intMax), nil, int64(3000000000), 1.0, false},
 		{"reopened reopened_use id", int64(3000000000), int64(intMax), int64(5), nil, 0.0, false},

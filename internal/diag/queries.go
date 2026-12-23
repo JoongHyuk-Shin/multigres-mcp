@@ -323,7 +323,7 @@ WHERE ps.last_value IS NULL AND pg_catalog.has_schema_privilege(sn.oid, 'USAGE')
            sn.nspname AS sequence_schema, sc.relname AS sequence, s.seqstart AS start_value,
            (p.reached + l.steps * s.seqincrement)::bigint AS limit_value, s.seqcycle AS cycle,
            coalesce(ps.last_value, nv.next_value) IS NOT NULL AS readable, ps.last_value, nv.next_value,
-           greatest(pg_catalog.floor((p.reached - s.seqstart) / s.seqincrement) + CASE WHEN ps.last_value IS NULL THEN 0 ELSE 1 END, 0) AS given,
+           greatest(CASE WHEN ps.last_value IS NULL THEN pg_catalog.ceil(l.gone) ELSE pg_catalog.floor(l.gone) + 1 END, 0) AS given,
            greatest(l.steps + CASE WHEN ps.last_value IS NULL THEN 1 ELSE 0 END, 0) AS remaining
     FROM pg_catalog.pg_class sc
     JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
@@ -331,8 +331,9 @@ WHERE ps.last_value IS NULL AND pg_catalog.has_schema_privilege(sn.oid, 'USAGE')
     LEFT JOIN pg_catalog.pg_sequences ps ON ps.schemaname = sn.nspname AND ps.sequencename = sc.relname
     LEFT JOIN next_values nv ON nv.seqid = sc.oid::bigint
     LEFT JOIN sequence_columns c ON c.seqid = sc.oid
-    CROSS JOIN LATERAL (SELECT coalesce(ps.last_value, nv.next_value, s.seqstart)::numeric AS reached) p
-    CROSS JOIN LATERAL (SELECT pg_catalog.floor((CASE WHEN s.seqincrement > 0 THEN least(s.seqmax, c.type_max) ELSE greatest(s.seqmin, c.type_min) END - p.reached) / s.seqincrement) AS steps) l
+    CROSS JOIN LATERAL (SELECT coalesce(ps.last_value, nv.next_value, s.seqstart)::numeric(40, 20) AS reached) p
+    CROSS JOIN LATERAL (SELECT pg_catalog.floor((CASE WHEN s.seqincrement > 0 THEN least(s.seqmax, c.type_max) ELSE greatest(s.seqmin, c.type_min) END - p.reached) / s.seqincrement) AS steps,
+                               (p.reached - s.seqstart) / s.seqincrement AS gone) l
     LEFT JOIN pg_catalog.pg_class t ON t.oid = c.relid
     LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
     LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.relid AND a.attnum = c.attnum
