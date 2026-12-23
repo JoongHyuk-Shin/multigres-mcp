@@ -10,6 +10,7 @@ const (
 	minIndexBloat       = 100 * 1024 * 1024
 	sequenceThreshold   = 0.9
 	maxSequenceRows     = 20
+	sequencesPerRead    = 200
 )
 
 const (
@@ -243,7 +244,15 @@ FROM (SELECT indexrelid FROM btree_column_statistics GROUP BY indexrelid HAVING 
 JOIN pg_catalog.pg_class ic ON ic.oid = l.indexrelid
 JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
 
-	sequencesQuery db.Query = `WITH RECURSIVE identity_columns AS (
+	unshownSequencesQuery db.Query = `SELECT sn.nspname, sc.relname
+FROM pg_catalog.pg_sequences ps
+JOIN pg_catalog.pg_namespace sn ON sn.nspname = ps.schemaname
+JOIN pg_catalog.pg_class sc ON sc.relnamespace = sn.oid AND sc.relname = ps.sequencename
+WHERE ps.last_value IS NULL AND pg_catalog.has_schema_privilege(sn.oid, 'USAGE')
+  AND CASE sc.relkind WHEN 'S' THEN pg_catalog.has_sequence_privilege(sc.oid, 'SELECT') END
+  AND (sc.relpersistence <> 'u' OR NOT pg_catalog.pg_is_in_recovery())`
+	nextValueTemplate db.Query = `SELECT tableoid::bigint, last_value FROM %[1]s WHERE NOT is_called`
+	sequencesQuery    db.Query = `WITH RECURSIVE identity_columns AS (
     SELECT d.objid AS seqid, d.refobjid AS relid, d.refobjsubid AS attnum
     FROM pg_catalog.pg_depend d
     WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'i'
@@ -254,19 +263,28 @@ JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
     JOIN pg_catalog.pg_inherits i ON i.inhparent = ic.relid
     JOIN pg_catalog.pg_class p ON p.oid = i.inhrelid AND p.relispartition
     JOIN pg_catalog.pg_attribute pa ON pa.attrelid = p.oid AND pa.attname = ta.attname
-), text_names AS (
-    SELECT ad.adrelid AS relid, ad.adnum AS attnum, pg_catalog.replace(m.captured[1], '''''', '''') AS name
+), column_defaults AS (
+    SELECT ad.adrelid AS relid, ad.adnum AS attnum, 'pg_catalog.pg_attrdef'::regclass AS catalog, ad.oid AS defaultid, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS expression
     FROM pg_catalog.pg_attrdef ad
-    CROSS JOIN LATERAL pg_catalog.regexp_matches(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), 'nextval\(\(+''((?:[^'']|'''')*)''(?:::(?:text|character varying)\)*)+::regclass\)', 'g') AS m(captured)
+    UNION ALL
+    SELECT a.attrelid, a.attnum, 'pg_catalog.pg_type'::regclass, ty.oid, pg_catalog.pg_get_expr(ty.typdefaultbin, 0)
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
+    WHERE NOT a.atthasdef AND c.relkind IN ('r', 'p', 'f') AND ty.typdefaultbin IS NOT NULL
+), text_names AS (
+    SELECT cd.relid, cd.attnum, pg_catalog.replace(m.captured[1], '''''', '''') AS name
+    FROM column_defaults cd
+    CROSS JOIN LATERAL pg_catalog.regexp_matches(cd.expression, 'nextval\(\(+''((?:[^'']|'''')*)''(?:::(?:text|character varying)\)*)+::regclass\)', 'g') AS m(captured)
 ), named_columns AS (
     SELECT relid, attnum, CASE WHEN name ~ '^\s*(?:"(?:[^"]|"")+"|(?:[A-Za-z_]|[^\x01-\x7f])(?:[A-Za-z0-9_$]|[^\x01-\x7f])*)(?:\s*\.\s*(?:"(?:[^"]|"")+"|(?:[A-Za-z_]|[^\x01-\x7f])(?:[A-Za-z0-9_$]|[^\x01-\x7f])*))*\s*$'
                                THEN pg_catalog.parse_ident(name)::name[] END AS parts
     FROM text_names
 ), value_columns AS (
-    SELECT d.refobjid AS seqid, ad.adrelid AS relid, ad.adnum AS attnum
+    SELECT d.refobjid AS seqid, cd.relid, cd.attnum
     FROM pg_catalog.pg_depend d
-    JOIN pg_catalog.pg_attrdef ad ON ad.oid = d.objid
-    WHERE d.classid = 'pg_catalog.pg_attrdef'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'n'
+    JOIN column_defaults cd ON cd.catalog = d.classid AND cd.defaultid = d.objid
+    WHERE d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'n'
     UNION
     SELECT seqid, relid, attnum FROM identity_columns
     UNION
@@ -296,29 +314,32 @@ JOIN pg_catalog.pg_stat_user_indexes ui ON ui.indexrelid = l.indexrelid`
            pg_catalog.max(CASE typid WHEN 'pg_catalog.int2'::regtype THEN 32767 WHEN 'pg_catalog.int4'::regtype THEN 2147483647 END) AS type_max
     FROM column_types
     GROUP BY seqid, relid, attnum
+), next_values AS (
+    SELECT n.seqid, ($2::bigint[])[n.ord] AS next_value
+    FROM pg_catalog.unnest($1::bigint[]) WITH ORDINALITY AS n(seqid, ord)
 ), sequence_rows AS (
     SELECT tn.nspname AS table_schema, t.relname AS table, a.attname AS column,
            pg_catalog.format_type(a.atttypid, a.atttypmod) AS column_type,
            sn.nspname AS sequence_schema, sc.relname AS sequence, s.seqstart AS start_value,
-           (coalesce(ps.last_value, s.seqstart)::numeric
-            + pg_catalog.floor((CASE WHEN s.seqincrement > 0 THEN least(s.seqmax, c.type_max) ELSE greatest(s.seqmin, c.type_min) END
-                                - coalesce(ps.last_value, s.seqstart)::numeric) / s.seqincrement) * s.seqincrement)::bigint AS limit_value,
-           s.seqincrement AS increment, s.seqcycle AS cycle,
-           pg_catalog.has_sequence_privilege(sc.oid, 'SELECT,USAGE') AS readable, ps.last_value
+           (p.reached + l.steps * s.seqincrement)::bigint AS limit_value, s.seqcycle AS cycle,
+           coalesce(ps.last_value, nv.next_value) IS NOT NULL AS readable, ps.last_value, nv.next_value,
+           greatest(pg_catalog.floor((p.reached - s.seqstart) / s.seqincrement) + CASE WHEN ps.last_value IS NULL THEN 0 ELSE 1 END, 0) AS given,
+           greatest(l.steps + CASE WHEN ps.last_value IS NULL THEN 1 ELSE 0 END, 0) AS remaining
     FROM pg_catalog.pg_class sc
     JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace
     JOIN pg_catalog.pg_sequence s ON s.seqrelid = sc.oid
     LEFT JOIN pg_catalog.pg_sequences ps ON ps.schemaname = sn.nspname AND ps.sequencename = sc.relname
+    LEFT JOIN next_values nv ON nv.seqid = sc.oid::bigint
     LEFT JOIN sequence_columns c ON c.seqid = sc.oid
+    CROSS JOIN LATERAL (SELECT coalesce(ps.last_value, nv.next_value, s.seqstart)::numeric AS reached) p
+    CROSS JOIN LATERAL (SELECT pg_catalog.floor((CASE WHEN s.seqincrement > 0 THEN least(s.seqmax, c.type_max) ELSE greatest(s.seqmin, c.type_min) END - p.reached) / s.seqincrement) AS steps) l
     LEFT JOIN pg_catalog.pg_class t ON t.oid = c.relid
     LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
     LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.relid AND a.attnum = c.attnum
     WHERE sc.relkind = 'S' AND NOT pg_catalog.pg_is_other_temp_schema(sn.oid)
 )
-SELECT table_schema, "table", "column", column_type, sequence_schema, sequence, start_value, limit_value, cycle, readable, last_value,
-       (CASE WHEN last_value IS NULL THEN NULL
-             WHEN (increment > 0 AND limit_value <= start_value) OR (increment < 0 AND limit_value >= start_value) THEN 1
-             ELSE (last_value::numeric - start_value) / (limit_value::numeric - start_value) END)::float8 AS fraction_used
+SELECT table_schema, "table", "column", column_type, sequence_schema, sequence, start_value, limit_value, cycle, readable, last_value, next_value,
+       CASE WHEN readable THEN coalesce(given / nullif(given + remaining, 0), 1)::float8 END AS fraction_used
 FROM sequence_rows
 ORDER BY fraction_used DESC NULLS LAST, sequence_schema, sequence, table_schema, "table", "column"`
 

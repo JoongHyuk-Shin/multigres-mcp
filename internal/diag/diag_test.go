@@ -30,8 +30,8 @@ func TestSequenceVerdictDoesNotCallHiddenSequencesHealthy(t *testing.T) {
 		{0, 0, "healthy (postgres-mcp threshold 90%)"},
 		{1, 0, "warning (1 sequences above 90% of the values from their start to their limit, postgres-mcp threshold)"},
 		{2, 3, "warning (2 sequences above 90% of the values from their start to their limit, postgres-mcp threshold)"},
-		{0, 1, "unknown (this role may not read the last value of 1 sequences, so this check cannot rule out the postgres-mcp threshold of 90%)"},
-		{0, 4, "unknown (this role may not read the last value of 4 sequences, so this check cannot rule out the postgres-mcp threshold of 90%)"},
+		{0, 1, "unknown (this role is shown neither a last nor a next value of 1 sequences, so this check cannot rule out the postgres-mcp threshold of 90%)"},
+		{0, 4, "unknown (this role is shown neither a last nor a next value of 4 sequences, so this check cannot rule out the postgres-mcp threshold of 90%)"},
 	} {
 		if got := sequenceVerdict(c.above, c.hidden); got != c.want {
 			t.Errorf("%d sequences above the threshold, %d hidden: verdict %q, want %q", c.above, c.hidden, got, c.want)

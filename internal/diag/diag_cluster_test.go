@@ -334,8 +334,40 @@ SELECT setval('%[1]s.named', 40);
 SELECT setval('%[1]s."Odd.Name"', 30000);
 SELECT setval('public.%[3]s', 12);
 CREATE SEQUENCE %[2]s.capped;
-SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin"), schema+"_bare", strings.Repeat("l", 70)))
-	defer testenv.Exec(t, setup, fmt.Sprintf("DROP SEQUENCE public.%s", schema+"_bare"))
+SELECT setval('%[2]s.capped', 7);
+CREATE SEQUENCE %[1]s.setback MAXVALUE 1000;
+SELECT nextval('%[1]s.setback');
+SELECT setval('%[1]s.setback', 999, false);
+CREATE SEQUENCE %[1]s.restarted MAXVALUE 1000;
+SELECT nextval('%[1]s.restarted');
+ALTER SEQUENCE %[1]s.restarted RESTART WITH 961;
+CREATE SEQUENCE %[1]s.rewound MINVALUE 1 MAXVALUE 2000 START 1000;
+SELECT setval('%[1]s.rewound', 5, false);
+CREATE SEQUENCE %[1]s.skewed INCREMENT 10 MAXVALUE 100;
+SELECT setval('%[1]s.skewed', 85, false);
+CREATE SEQUENCE %[1]s.sunk INCREMENT -1 MINVALUE -1000 MAXVALUE -1;
+SELECT setval('%[1]s.sunk', -991, false);
+CREATE SEQUENCE %[1]s.unstarted START 3000000000;
+CREATE TABLE %[1]s.unstarted_use (id int DEFAULT nextval('%[1]s.unstarted'));
+CREATE SEQUENCE %[1]s.reopened START 3000000000;
+CREATE TABLE %[1]s.reopened_use (id int DEFAULT nextval('%[1]s.reopened'));
+SELECT setval('%[1]s.reopened', 5);
+CREATE SEQUENCE %[1]s.overrun;
+CREATE TABLE %[1]s.overrun_use (id int DEFAULT nextval('%[1]s.overrun'));
+SELECT setval('%[1]s.overrun', 2147483648, false);
+CREATE SEQUENCE %[1]s.issued;
+SELECT setval('%[1]s.issued', 2000000000);
+CREATE DOMAIN %[1]s.issued_id AS int DEFAULT nextval('%[1]s.issued');
+CREATE DOMAIN %[1]s.issued_child AS %[1]s.issued_id;
+CREATE SEQUENCE %[1]s.spelled;
+CREATE DOMAIN %[1]s.spelled_id AS smallint DEFAULT nextval('%[1]s.spelled'::text);
+CREATE TABLE %[1]s.issued_use (base %[1]s.issued_id, child %[1]s.issued_child, spelled %[1]s.spelled_id, cleared %[1]s.issued_id DEFAULT NULL, fixed %[1]s.issued_id DEFAULT 7, cleared_spelled %[1]s.spelled_id DEFAULT NULL);
+CREATE VIEW %[1]s.issued_view AS SELECT base, spelled FROM %[1]s.issued_use;
+CREATE TABLE %[1]s.issued_parted (id %[1]s.issued_id, k int) PARTITION BY RANGE (k);
+CREATE FOREIGN DATA WRAPPER %[1]s_fdw;
+CREATE SERVER %[1]s_server FOREIGN DATA WRAPPER %[1]s_fdw;
+CREATE FOREIGN TABLE %[1]s.issued_foreign (id %[1]s.issued_id) SERVER %[1]s_server`, schema, testenv.Schema(t, "seqtwin"), schema+"_bare", strings.Repeat("l", 70)))
+	defer testenv.Exec(t, setup, fmt.Sprintf("DROP SEQUENCE public.%[1]s_bare; DROP FOREIGN DATA WRAPPER %[1]s_fdw CASCADE", schema))
 	other := testenv.Connect(t, testenv.NodeURL(testenv.PrimaryPort(t)))
 	defer other.Close(context.Background())
 	testenv.Exec(t, other, "CREATE TEMP TABLE seq_temp (id serial)")
@@ -368,52 +400,67 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin"), schema+
 		got[key] = row
 	}
 	const intMax = 2147483647
-	share := func(last, start, limit float64) float64 { return (last - start) / (limit - start) }
+	share := func(last, start, limit float64) float64 {
+		return (math.Abs(last-start) + 1) / (math.Abs(limit-start) + 1)
+	}
 	want := []struct {
-		key                string
-		start, limit, last any
-		used               any
-		cycle              bool
+		key                      string
+		start, limit, last, next any
+		used                     float64
+		cycle                    bool
 	}{
-		{"ident_id_seq ident id", int64(1), int64(intMax), int64(2000000000), share(2000000000, 1, intMax), false},
-		{"widened_id_seq widened id", int64(1), int64(intMax), int64(2000000000), share(2000000000, 1, intMax), false},
-		{"capped capped_use id", int64(1), int64(1000), int64(950), share(950, 1, 1000), false},
-		{"capped capped_use code", int64(1), int64(1000), int64(950), share(950, 1, 1000), false},
-		{"down down_use id", int64(-1), int64(-1000), int64(-950), share(-950, -1, -1000), false},
-		{"wide narrow id", int64(1), int64(intMax), int64(2000000000), share(2000000000, 1, intMax), false},
-		{"domained domained_use id", int64(1), int64(intMax), int64(2000000000), share(2000000000, 1, intMax), false},
-		{"from_min from_min_use id", int64(-2147483648), int64(intMax), int64(1900000000), share(1900000000, -2147483648, intMax), false},
-		{"edge edge_use id", int64(2147483647), int64(2147483647), int64(2147483647), 1.0, false},
-		{"outside outside_use id", int64(3000000000), int64(intMax), int64(3000000000), 1.0, false},
-		{"alone <nil> <nil>", int64(1), int64(100), int64(99), share(99, 1, 100), false},
-		{"looped <nil> <nil>", int64(1), int64(10), int64(9), share(9, 1, 10), true},
-		{"parted_id_seq parted id", int64(1), int64(intMax), nil, nil, false},
-		{"parted_id_seq parted_1 id", int64(1), int64(intMax), nil, nil, false},
-		{"pident_id_seq pident id", int64(1), int64(intMax), nil, nil, false},
-		{"pident_id_seq pident_a id", int64(1), int64(intMax), nil, nil, false},
-		{"pident_id_seq pident_a_1 id", int64(1), int64(intMax), nil, nil, false},
-		{"pident_id_seq pident_moved id", int64(1), int64(intMax), nil, nil, false},
-		{"ibase_id_seq ibase id", int64(1), int64(intMax), nil, nil, false},
-		{"ichild_id_seq ichild id", int64(1), int64(intMax), nil, nil, false},
-		{"unused_id_seq unused id", int64(1), int64(intMax), nil, nil, false},
-		{"tiny tiny_use id", int64(1), int64(32767), int64(30000), share(30000, 1, 32767), false},
-		{"sink sink_use id", int64(-1), int64(-2147483648), int64(-2000000000), share(-2000000000, -1, -2147483648), false},
-		{"spare spare_use id", int64(intMax), int64(intMax), nil, nil, false},
-		{"huge <nil> <nil>", int64(math.MinInt64), int64(math.MaxInt64), int64(0), 0.5, false},
-		{"step50 step50_use id", int64(1), int64(51), int64(51), 1.0, false},
-		{"step10 <nil> <nil>", int64(1), int64(95), int64(95), 1.0, false},
-		{"drop7 <nil> <nil>", int64(-1), int64(-99), int64(-92), share(-92, -1, -99), false},
-		{"step10big step10big_use id", int64(1), int64(2147483641), int64(2147483641), 1.0, false},
-		{"named named_use id", int64(1), int64(math.MaxInt64), int64(40), share(40, 1, math.MaxInt64), false},
-		{"Odd.Name named_use odd", int64(1), int64(intMax), int64(30000), share(30000, 1, intMax), false},
-		{"it's named_use quoted", int64(1), int64(intMax), nil, nil, false},
-		{strings.Repeat("l", 63) + " named_use long", int64(1), int64(intMax), nil, nil, false},
-		{"first named_use pair", int64(1), int64(math.MaxInt64), nil, nil, false},
-		{"second named_use pair", int64(1), int64(math.MaxInt64), nil, nil, false},
-		{"three named_use three", int64(1), int64(intMax), nil, nil, false},
-		{"vchar named_use vchar", int64(1), int64(intMax), nil, nil, false},
-		{"vchain named_use vchain", int64(1), int64(intMax), nil, nil, false},
-		{"past10 past10_use id", int64(1), int64(2147483641), int64(2147483651), share(2147483651, 1, 2147483641), false},
+		{"ident_id_seq ident id", int64(1), int64(intMax), int64(2000000000), nil, share(2000000000, 1, intMax), false},
+		{"widened_id_seq widened id", int64(1), int64(intMax), int64(2000000000), nil, share(2000000000, 1, intMax), false},
+		{"capped capped_use id", int64(1), int64(1000), int64(950), nil, share(950, 1, 1000), false},
+		{"capped capped_use code", int64(1), int64(1000), int64(950), nil, share(950, 1, 1000), false},
+		{"down down_use id", int64(-1), int64(-1000), int64(-950), nil, share(-950, -1, -1000), false},
+		{"wide narrow id", int64(1), int64(intMax), int64(2000000000), nil, share(2000000000, 1, intMax), false},
+		{"domained domained_use id", int64(1), int64(intMax), int64(2000000000), nil, share(2000000000, 1, intMax), false},
+		{"from_min from_min_use id", int64(-2147483648), int64(intMax), int64(1900000000), nil, share(1900000000, -2147483648, intMax), false},
+		{"edge edge_use id", int64(2147483647), int64(2147483647), int64(2147483647), nil, 1.0, false},
+		{"outside outside_use id", int64(3000000000), int64(intMax), int64(3000000000), nil, 1.0, false},
+		{"alone <nil> <nil>", int64(1), int64(100), int64(99), nil, share(99, 1, 100), false},
+		{"looped <nil> <nil>", int64(1), int64(10), int64(9), nil, share(9, 1, 10), true},
+		{"parted_id_seq parted id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"parted_id_seq parted_1 id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"pident_id_seq pident id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"pident_id_seq pident_a id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"pident_id_seq pident_a_1 id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"pident_id_seq pident_moved id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"ibase_id_seq ibase id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"ichild_id_seq ichild id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"unused_id_seq unused id", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"tiny tiny_use id", int64(1), int64(32767), int64(30000), nil, share(30000, 1, 32767), false},
+		{"sink sink_use id", int64(-1), int64(-2147483648), int64(-2000000000), nil, share(-2000000000, -1, -2147483648), false},
+		{"spare spare_use id", int64(intMax), int64(intMax), nil, int64(intMax), 0.0, false},
+		{"huge <nil> <nil>", int64(math.MinInt64), int64(math.MaxInt64), int64(0), nil, 0.5, false},
+		{"step50 step50_use id", int64(1), int64(51), int64(51), nil, 1.0, false},
+		{"step10 <nil> <nil>", int64(1), int64(95), int64(95), nil, 1.0, false},
+		{"drop7 <nil> <nil>", int64(-1), int64(-99), int64(-92), nil, 14.0 / 15, false},
+		{"step10big step10big_use id", int64(1), int64(2147483641), int64(2147483641), nil, 1.0, false},
+		{"named named_use id", int64(1), int64(math.MaxInt64), int64(40), nil, share(40, 1, math.MaxInt64), false},
+		{"Odd.Name named_use odd", int64(1), int64(intMax), int64(30000), nil, share(30000, 1, intMax), false},
+		{"it's named_use quoted", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{strings.Repeat("l", 63) + " named_use long", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"first named_use pair", int64(1), int64(math.MaxInt64), nil, int64(1), 0.0, false},
+		{"second named_use pair", int64(1), int64(math.MaxInt64), nil, int64(1), 0.0, false},
+		{"three named_use three", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"vchar named_use vchar", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"vchain named_use vchain", int64(1), int64(intMax), nil, int64(1), 0.0, false},
+		{"past10 past10_use id", int64(1), int64(2147483641), int64(2147483651), nil, 1.0, false},
+		{"setback <nil> <nil>", int64(1), int64(1000), nil, int64(999), 0.998, false},
+		{"restarted <nil> <nil>", int64(1), int64(1000), nil, int64(961), 0.96, false},
+		{"rewound <nil> <nil>", int64(1000), int64(2000), nil, int64(5), 0.0, false},
+		{"skewed <nil> <nil>", int64(1), int64(95), nil, int64(85), 0.8, false},
+		{"sunk <nil> <nil>", int64(-1), int64(-1000), nil, int64(-991), 0.99, false},
+		{"unstarted unstarted_use id", int64(3000000000), int64(intMax), nil, int64(3000000000), 1.0, false},
+		{"reopened reopened_use id", int64(3000000000), int64(intMax), int64(5), nil, 0.0, false},
+		{"overrun overrun_use id", int64(1), int64(intMax), nil, int64(2147483648), 1.0, false},
+		{"issued issued_use base", int64(1), int64(intMax), int64(2000000000), nil, share(2000000000, 1, intMax), false},
+		{"issued issued_use child", int64(1), int64(intMax), int64(2000000000), nil, share(2000000000, 1, intMax), false},
+		{"issued issued_parted id", int64(1), int64(intMax), int64(2000000000), nil, share(2000000000, 1, intMax), false},
+		{"issued issued_foreign id", int64(1), int64(intMax), int64(2000000000), nil, share(2000000000, 1, intMax), false},
+		{"spelled issued_use spelled", int64(1), int64(32767), nil, int64(1), 0.0, false},
 	}
 	if bare["table_schema"] != schema || bare["table"] != "named_use" || bare["column"] != "bare" || bare["limit_value"] != int64(intMax) {
 		t.Errorf("as postgres, the row of public.%s, which named_use.bare names as text without a schema and the search path finds: %v, want the column %s.named_use.bare and limit_value %d", schema+"_bare", bare, schema, intMax)
@@ -427,16 +474,11 @@ SELECT setval('%[2]s.capped', 7)`, schema, testenv.Schema(t, "seqtwin"), schema+
 			t.Errorf("as postgres, no row %q (sequence, table, column)", w.key)
 			continue
 		}
-		if row["start_value"] != w.start || row["limit_value"] != w.limit || row["last_value"] != w.last || row["cycle"] != w.cycle || row["readable"] != true {
-			t.Errorf("row %q: start_value %v, limit_value %v, last_value %v, cycle %v, readable %v; want %v, %v, %v, %v, true", w.key, row["start_value"], row["limit_value"], row["last_value"], row["cycle"], row["readable"], w.start, w.limit, w.last, w.cycle)
+		if row["start_value"] != w.start || row["limit_value"] != w.limit || row["last_value"] != w.last || row["next_value"] != w.next || row["cycle"] != w.cycle || row["readable"] != true {
+			t.Errorf("row %q: start_value %v, limit_value %v, last_value %v, next_value %v, cycle %v, readable %v; want %v, %v, %v, %v, %v, true", w.key, row["start_value"], row["limit_value"], row["last_value"], row["next_value"], row["cycle"], row["readable"], w.start, w.limit, w.last, w.next, w.cycle)
 		}
-		used, isFloat := row["fraction_used"].(float64)
-		if w.used == nil {
-			if row["fraction_used"] != nil {
-				t.Errorf("row %q: fraction_used %v for a sequence never used, want null", w.key, row["fraction_used"])
-			}
-		} else if want := w.used.(float64); !isFloat || math.Abs(used-want) > 1e-12 {
-			t.Errorf("row %q: fraction_used %v, want %v, the share of the values from start_value to limit_value up to last_value", w.key, row["fraction_used"], want)
+		if used, isFloat := row["fraction_used"].(float64); !isFloat || math.Abs(used-w.used) > 1e-12 {
+			t.Errorf("row %q: fraction_used %v, want %v, the values given since start_value out of those and the ones left up to limit_value", w.key, row["fraction_used"], w.used)
 		}
 	}
 	if verdict := lines[len(lines)-1]; !strings.HasPrefix(verdict, "verdict: warning (") {
@@ -497,9 +539,15 @@ SELECT setval('%[1]s.shown_id_seq', 5);
 CREATE TABLE %[1]s.kept (id serial);
 SELECT setval('%[1]s.kept_id_seq', 2000000000);
 CREATE TABLE %[2]s.walled (id serial);
+CREATE SEQUENCE %[2]s.fenced;
+CREATE SEQUENCE %[1]s.setback MAXVALUE 1000;
+SELECT setval('%[1]s.setback', 999, false);
+CREATE SEQUENCE %[1]s.read_back MAXVALUE 1000;
+SELECT setval('%[1]s.read_back', 5, false);
 GRANT USAGE ON SCHEMA %[1]s TO %[3]s;
 GRANT SELECT ON ALL TABLES IN SCHEMA %[1]s TO %[3]s;
-GRANT USAGE ON SEQUENCE %[1]s.shown_id_seq TO %[3]s`, schema, walled, role))
+GRANT USAGE ON SEQUENCE %[1]s.shown_id_seq, %[1]s.setback TO %[3]s;
+GRANT SELECT ON SEQUENCE %[1]s.read_back, %[2]s.fenced TO %[3]s`, schema, walled, role))
 
 	roleURL := fmt.Sprintf("postgres://%[1]s:%[1]s@localhost:15432/postgres", role)
 	rows := sequenceRows(t, roleURL)
@@ -509,29 +557,32 @@ GRANT USAGE ON SEQUENCE %[1]s.shown_id_seq TO %[3]s`, schema, walled, role))
 		seen[fmt.Sprintf("%v.%v", row["sequence_schema"], row["sequence"])] = row
 	}
 	for name, want := range map[string]struct {
-		readable bool
-		last     any
+		readable                bool
+		limit, last, next, used any
 	}{
-		schema + ".shown_id_seq":  {true, int64(5)},
-		schema + ".kept_id_seq":   {false, nil},
-		walled + ".walled_id_seq": {false, nil},
+		schema + ".shown_id_seq":  {true, int64(2147483647), int64(5), nil, 5.0 / 2147483647},
+		schema + ".read_back":     {true, int64(1000), nil, int64(5), 0.004},
+		schema + ".setback":       {false, int64(1000), nil, nil, nil},
+		schema + ".kept_id_seq":   {false, int64(2147483647), nil, nil, nil},
+		walled + ".walled_id_seq": {false, int64(2147483647), nil, nil, nil},
+		walled + ".fenced":        {false, int64(9223372036854775807), nil, nil, nil},
 	} {
 		row, ok := seen[name]
 		if !ok {
 			t.Errorf("as %s, no row for %s", role, name)
 			continue
 		}
-		if row["readable"] != want.readable || row["last_value"] != want.last {
-			t.Errorf("as %s, %s: readable %v, last_value %v; want %v, %v", role, name, row["readable"], row["last_value"], want.readable, want.last)
+		if row["readable"] != want.readable || row["limit_value"] != want.limit || row["last_value"] != want.last || row["next_value"] != want.next || row["fraction_used"] != want.used {
+			t.Errorf("as %s, %s: readable %v, limit_value %v, last_value %v, next_value %v, fraction_used %v; want %v, %v, %v, %v, %v", role, name, row["readable"], row["limit_value"], row["last_value"], row["next_value"], row["fraction_used"], want.readable, want.limit, want.last, want.next, want.used)
 		}
 	}
 	text := strings.Join(lines, "\n")
-	counted := regexp.MustCompile(`sequences whose last value this role may not read: (\d+) of (\d+);`).FindStringSubmatch(text)
+	counted := regexp.MustCompile(`sequences with neither a last nor a next value shown to this role: (\d+) of (\d+);`).FindStringSubmatch(text)
 	if counted == nil {
-		t.Fatalf("as %s, the check does not count the sequences whose last value it may not read:\n%s", role, text)
+		t.Fatalf("as %s, the check does not count the sequences whose last and next value it may not read:\n%s", role, text)
 	}
-	if hidden, _ := strconv.Atoi(counted[1]); hidden < 2 {
-		t.Errorf("as %s, %d sequences counted as hidden, want at least kept_id_seq and walled_id_seq", role, hidden)
+	if hidden, _ := strconv.Atoi(counted[1]); hidden < 4 {
+		t.Errorf("as %s, %d sequences counted as hidden, want at least setback, kept_id_seq, walled_id_seq and fenced", role, hidden)
 	}
 	if verdict := lines[len(lines)-1]; !strings.HasPrefix(verdict, "verdict: unknown (") {
 		t.Errorf("as %s, with kept_id_seq above 90%% of its values but hidden, the check ends with %q", role, verdict)
@@ -546,12 +597,22 @@ func TestSequenceCheckShowsTheMostUsedRowsAndCountsThemAll(t *testing.T) {
 	for i := 1; i <= 22; i++ {
 		fmt.Fprintf(&statements, "CREATE SEQUENCE %[1]s.full_%[2]d MAXVALUE 100;\nSELECT setval('%[1]s.full_%[2]d', 95);\n", schema, i)
 	}
-	for i := 1; i <= 5; i++ {
-		fmt.Fprintf(&statements, "CREATE SEQUENCE %s.idle_%d;\n", schema, i)
+	const idle = 2*sequencesPerRead + 1
+	for i := 1; i <= idle; i++ {
+		fmt.Fprintf(&statements, "CREATE SEQUENCE %s.idle_%d START %d;\n", schema, i, i)
 	}
 	testenv.Exec(t, setup, statements.String())
 
 	all := sequenceRows(t, testenv.GatewayURL())
+	read := 0
+	for _, row := range all {
+		if name, _ := row["sequence"].(string); row["sequence_schema"] == schema && row["next_value"] != nil && name == fmt.Sprintf("idle_%v", row["next_value"]) {
+			read++
+		}
+	}
+	if read != idle {
+		t.Errorf("%d of the %d sequences never used have their start as next_value, want all of them, also those past the %d read by one statement", read, idle, sequencesPerRead)
+	}
 	shown, lines := sequenceCheck(t, testenv.GatewayURL())
 	if len(all) <= 20 {
 		t.Fatalf("%d sequence rows in the database, so this test does not reach the 20 rows the check shows", len(all))
@@ -581,6 +642,45 @@ func TestSequenceCheckShowsTheMostUsedRowsAndCountsThemAll(t *testing.T) {
 	}
 	if above, _ := strconv.Atoi(counted[1]); above < 22 {
 		t.Errorf("the warning counts %d sequences above 90%%, want at least the 22 of %s, which do not all fit in the rows shown", above, schema)
+	}
+}
+
+func TestSequenceCheckOnAStandbyCountsUnloggedSequencesAsHidden(t *testing.T) {
+	primary := testenv.PrimaryPort(t)
+	standby := 0
+	for _, port := range testenv.NodePorts() {
+		if port != primary {
+			standby = port
+		}
+	}
+	setup := testenv.Connect(t, testenv.NodeURL(primary))
+	defer setup.Close(context.Background())
+	schema := testenv.Schema(t, "seqstandby")
+	testenv.Exec(t, setup, fmt.Sprintf(`CREATE UNLOGGED TABLE %[1]s.unlogged (id serial);
+CREATE SEQUENCE %[1]s.setback MAXVALUE 1000;
+SELECT setval('%[1]s.setback', 999, false)`, schema))
+	replica := testenv.Connect(t, testenv.NodeURL(standby))
+	defer replica.Close(context.Background())
+	deadline := time.Now().Add(20 * time.Second)
+	for testenv.Count(t, replica, "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'S'", schema) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the standby on port %d has not replayed the sequences of %s", standby, schema)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	got := map[any][3]any{}
+	for _, row := range sequenceRows(t, testenv.NodeURL(standby)) {
+		if row["sequence_schema"] == schema {
+			got[row["sequence"]] = [3]any{row["readable"], row["next_value"], row["fraction_used"]}
+		}
+	}
+	want := map[any][3]any{
+		"unlogged_id_seq": {false, nil, nil},
+		"setback":         {true, int64(999), 0.998},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("on a standby, readable, next_value and fraction_used of the sequences: %v, want %v (Postgres does not read an unlogged sequence during recovery)", got, want)
 	}
 }
 
@@ -632,7 +732,7 @@ func sequenceRows(t *testing.T, url string) []map[string]any {
 	defer d.Close()
 	var rows []map[string]any
 	_, err = d.Read(context.Background(), db.Plan{Timeout: 10 * time.Second}, func(ctx context.Context, tx *db.Tx) error {
-		rows, err = rowsOf(ctx, tx, sequencesQuery)
+		rows, err = loadSequenceRows(ctx, tx)
 		return err
 	})
 	if err != nil {
