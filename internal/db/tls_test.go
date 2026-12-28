@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,6 +75,59 @@ func TestEveryServerReceivesTheClientCertificateOfTheURL(t *testing.T) {
 	}
 }
 
+func TestAGatewayIsNotReachedUnencryptedWhenTheClientCertificateStopsLoading(t *testing.T) {
+	ca := systemAuthority(t)
+	_, anotherKey := ca.issueFiles(t, "client.test")
+	for name, spoil := range map[string]func(keyFile string) error{
+		"key removed":        os.Remove,
+		"key of another one": func(keyFile string) error { return os.Rename(anotherKey, keyFile) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			certFile, keyFile := ca.issueFiles(t, "client.test")
+			server := listenTLS(t, ca.issue(t, "localhost"))
+			d, err := Open(Options{URL: "postgres://u:p@localhost:" + strconv.Itoa(server.port) + "/db?sslmode=prefer&sslcert=" + certFile + "&sslkey=" + keyFile})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			if err := spoil(keyFile); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err = d.Read(ctx, Plan{Timeout: time.Second}, func(context.Context, *Tx) error { return nil })
+			for _, got := range server.stop() {
+				if got.unencrypted {
+					t.Errorf("the server received an unencrypted startup packet (client error: %v)", err)
+				}
+			}
+			if err == nil || !strings.Contains(err.Error(), "unable to") {
+				t.Errorf("client error: %v, want the reason the client certificate does not load", err)
+			}
+		})
+	}
+}
+
+func TestAGatewayThatAsksForNoClientCertificateIsReachedWithoutTheFilesWhenOnlyTLSIsAllowed(t *testing.T) {
+	ca := systemAuthority(t)
+	certFile, keyFile := ca.issueFiles(t, "client.test")
+	server := listenAsking(t, ca.issue(t, "localhost"), tls.NoClientCert)
+	d, err := Open(Options{URL: "postgres://u:p@localhost:" + strconv.Itoa(server.port) + "/db?sslmode=require&sslcert=" + certFile + "&sslkey=" + keyFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := os.Remove(keyFile); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = d.Read(ctx, Plan{Timeout: time.Second}, func(context.Context, *Tx) error { return nil })
+	if all := server.stop(); len(all) != 1 || !all[0].startup || all[0].unencrypted {
+		t.Errorf("the server received %+v, want one encrypted startup packet (client error: %v)", all, err)
+	}
+}
+
 func TestANodeIsSentAServerNameOnlyWhenTheURLAllowsIt(t *testing.T) {
 	ca := systemAuthority(t)
 	for _, c := range []struct{ gateway, query, want string }{
@@ -106,8 +161,11 @@ func connectOnce(gateway, node string, port int, query string) error {
 	return err
 }
 
+const sslRequestCode = 80877103
+
 type received struct {
 	startup            bool
+	unencrypted        bool
 	serverName         string
 	clientCertificates int
 }
@@ -115,6 +173,16 @@ type received struct {
 type tlsServer struct {
 	port     int
 	received chan received
+	listener net.Listener
+}
+
+func (s tlsServer) stop() []received {
+	_ = s.listener.Close()
+	var all []received
+	for got := range s.received {
+		all = append(all, got)
+	}
+	return all
 }
 
 func (s tlsServer) seen(t *testing.T) received {
@@ -130,35 +198,46 @@ func (s tlsServer) seen(t *testing.T) received {
 
 func listenTLS(t *testing.T, certificate tls.Certificate) tlsServer {
 	t.Helper()
+	return listenAsking(t, certificate, tls.RequestClientCert)
+}
+
+func listenAsking(t *testing.T, certificate tls.Certificate, clientAuth tls.ClientAuthType) tlsServer {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	server := tlsServer{port: listener.Addr().(*net.TCPAddr).Port, received: make(chan received, 8)}
+	server := tlsServer{port: listener.Addr().(*net.TCPAddr).Port, received: make(chan received, 8), listener: listener}
 	go func() {
+		defer close(server.received)
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			server.received <- receiveStartup(conn, certificate)
+			server.received <- receiveStartup(conn, certificate, clientAuth)
 			_ = conn.Close()
 		}
 	}()
 	return server
 }
 
-func receiveStartup(conn net.Conn, certificate tls.Certificate) received {
+func receiveStartup(conn net.Conn, certificate tls.Certificate, clientAuth tls.ClientAuthType) received {
 	var got received
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.ReadFull(conn, make([]byte, 8)); err != nil {
+	header := make([]byte, 8)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		return got
+	}
+	if binary.BigEndian.Uint32(header[4:]) != sslRequestCode {
+		got.startup, got.unencrypted = true, true
 		return got
 	}
 	if _, err := conn.Write([]byte{'S'}); err != nil {
 		return got
 	}
-	encrypted := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}, ClientAuth: tls.RequestClientCert})
+	encrypted := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}, ClientAuth: clientAuth})
 	if err := encrypted.Handshake(); err != nil {
 		return got
 	}
