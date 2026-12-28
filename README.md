@@ -43,7 +43,7 @@ Every option can be given as a flag or as an environment variable. A flag wins o
 | `--access-mode` | `MULTIGRES_MCP_ACCESS_MODE` | `restricted` | `restricted` (read-only) or `unrestricted` (adds the write tools). |
 | `--sql-timeout` | `MULTIGRES_MCP_SQL_TIMEOUT` | `25s` | Statement timeout for the SQL every tool sends. See "Things to know". |
 
-Direct node connections reuse the user, password, database and TLS settings of `--database-url` and take the host and port from multiadmin. Where those TLS settings check the host name in the server's certificate, a node's certificate must name the node's host, or its replacement in `--node-host-map`.
+Direct node connections reuse the user, password, database and TLS settings of `--database-url` and take the host and port from multiadmin. Where those TLS settings check the host name in the server's certificate, a node's certificate must name the node's host, or its replacement in `--node-host-map`. Unless that host is an IP address, the node is then sent its name even with `sslsni=0`.
 
 In the local Docker cluster both nodes report the host `localhost`, while their Postgres ports are reachable only at the container's address. Find that address in the Multigres checkout with:
 
