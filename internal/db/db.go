@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -163,19 +162,7 @@ func newPool(url string, readOnly bool, size int32, handler handlerBuilder) (*pg
 	}
 	poolCfg.ConnConfig = connCfg
 	poolCfg.MaxConns = size
-	if fallsBackToUnencrypted(connCfg) {
-		poolCfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
-			_, err := connConfig(url, readOnly, handler)
-			return err
-		}
-	}
 	return pgxpool.NewWithConfig(context.Background(), poolCfg)
-}
-
-func fallsBackToUnencrypted(cfg *pgx.ConnConfig) bool {
-	return cfg.TLSConfig != nil && slices.ContainsFunc(cfg.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
-		return fallback.TLSConfig == nil
-	})
 }
 
 func connConfig(url string, readOnly bool, handler handlerBuilder) (*pgx.ConnConfig, error) {
