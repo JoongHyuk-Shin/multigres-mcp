@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -117,8 +118,8 @@ func ReadNode(ctx context.Context, url string, host string, port int, plan Plan,
 }
 
 func retarget(cfg *pgx.ConnConfig, host string, port uint16) {
+	nameServer(cfg.TLSConfig, cfg.Host, host)
 	cfg.Host, cfg.Port = host, port
-	cfg.TLSConfig = tlsForHost(cfg.TLSConfig, host)
 	plain, encrypted := cfg.TLSConfig == nil, cfg.TLSConfig != nil
 	var fallbacks []*pgconn.FallbackConfig
 	for _, fallback := range cfg.Fallbacks {
@@ -128,19 +129,17 @@ func retarget(cfg *pgx.ConnConfig, host string, port uint16) {
 		}
 		if fallback.TLSConfig != nil && !encrypted {
 			encrypted = true
-			fallbacks = append(fallbacks, &pgconn.FallbackConfig{Host: host, Port: port, TLSConfig: tlsForHost(fallback.TLSConfig, host)})
+			nameServer(fallback.TLSConfig, fallback.Host, host)
+			fallbacks = append(fallbacks, &pgconn.FallbackConfig{Host: host, Port: port, TLSConfig: fallback.TLSConfig})
 		}
 	}
 	cfg.Fallbacks = fallbacks
 }
 
-func tlsForHost(config *tls.Config, host string) *tls.Config {
-	if config == nil || config.ServerName == "" {
-		return config
+func nameServer(config *tls.Config, parsedHost, host string) {
+	if config != nil && (config.ServerName != "" || net.ParseIP(parsedHost) != nil) {
+		config.ServerName = host
 	}
-	retargeted := config.Clone()
-	retargeted.ServerName = host
-	return retargeted
 }
 
 type handlerBuilder func(*pgconn.PgConn) ctxwatch.Handler
