@@ -40,6 +40,8 @@ func TestAServerIsSentNothingUntilItsCertificateNamesTheHostConnectedTo(t *testi
 		{"node by name, another's certificate", "gateway.test", "localhost", "sslmode=verify-ca", []string{"other.test"}, false},
 		{"node by name behind a gateway address, its certificate", "192.0.2.1", "localhost", "sslmode=verify-ca", []string{"localhost"}, true},
 		{"node by name behind a gateway address, the gateway's certificate", "192.0.2.1", "localhost", "sslmode=verify-ca", []string{"192.0.2.1"}, false},
+		{"node without server names, its certificate", "gateway.test", "localhost", "sslmode=verify-ca&sslsni=0", []string{"localhost"}, true},
+		{"node without server names, the gateway's certificate", "gateway.test", "localhost", "sslmode=verify-ca&sslsni=0", []string{"gateway.test"}, false},
 		{"node by address, its certificate", "gateway.test", "127.0.0.1", "sslmode=verify-ca", []string{"127.0.0.1"}, true},
 		{"node by address, the gateway's certificate", "gateway.test", "127.0.0.1", "sslmode=verify-ca", []string{"gateway.test"}, false},
 		{"node by address behind a gateway address, its certificate", "192.0.2.1", "127.0.0.1", "sslmode=verify-ca", []string{"127.0.0.1"}, true},
@@ -73,11 +75,16 @@ func TestEveryServerReceivesTheClientCertificateOfTheURL(t *testing.T) {
 
 func TestANodeIsSentAServerNameOnlyWhenTheURLAllowsIt(t *testing.T) {
 	ca := systemAuthority(t)
-	for query, want := range map[string]string{"sslmode=require": "localhost", "sslmode=require&sslsni=0": ""} {
+	for _, c := range []struct{ gateway, query, want string }{
+		{"gateway.test", "sslmode=require", "localhost"},
+		{"gateway.test", "sslmode=require&sslsni=0", ""},
+		{"192.0.2.1", "sslmode=require&sslsni=0", ""},
+		{"192.0.2.1", "sslmode=verify-ca&sslsni=0&sslrootcert=" + ca.file, ""},
+	} {
 		server := listenTLS(t, ca.issue(t, "localhost"))
-		err := connectOnce("gateway.test", "localhost", server.port, query)
-		if got := server.seen(t); !got.startup || got.serverName != want {
-			t.Errorf("%s: startup packet %t, server name %q, want %q (client error: %v)", query, got.startup, got.serverName, want, err)
+		err := connectOnce(c.gateway, "localhost", server.port, c.query)
+		if got := server.seen(t); !got.startup || got.serverName != c.want {
+			t.Errorf("gateway %s, %s: startup packet %t, server name %q, want %q (client error: %v)", c.gateway, c.query, got.startup, got.serverName, c.want, err)
 		}
 	}
 }

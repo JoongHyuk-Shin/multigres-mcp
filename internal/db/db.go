@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"net"
 	"strings"
 	"time"
 
@@ -118,7 +117,7 @@ func ReadNode(ctx context.Context, url string, host string, port int, plan Plan,
 }
 
 func retarget(cfg *pgx.ConnConfig, host string, port uint16) {
-	nameServer(cfg.TLSConfig, cfg.Host, host)
+	nameServer(cfg.TLSConfig, host)
 	cfg.Host, cfg.Port = host, port
 	plain, encrypted := cfg.TLSConfig == nil, cfg.TLSConfig != nil
 	var fallbacks []*pgconn.FallbackConfig
@@ -129,15 +128,19 @@ func retarget(cfg *pgx.ConnConfig, host string, port uint16) {
 		}
 		if fallback.TLSConfig != nil && !encrypted {
 			encrypted = true
-			nameServer(fallback.TLSConfig, fallback.Host, host)
+			nameServer(fallback.TLSConfig, host)
 			fallbacks = append(fallbacks, &pgconn.FallbackConfig{Host: host, Port: port, TLSConfig: fallback.TLSConfig})
 		}
 	}
 	cfg.Fallbacks = fallbacks
 }
 
-func nameServer(config *tls.Config, parsedHost, host string) {
-	if config != nil && (config.ServerName != "" || net.ParseIP(parsedHost) != nil) {
+func nameServer(config *tls.Config, host string) {
+	if config == nil {
+		return
+	}
+	verifiedBySystemRoots := config.VerifyPeerCertificate != nil && config.RootCAs == nil
+	if config.ServerName != "" || verifiedBySystemRoots {
 		config.ServerName = host
 	}
 }
