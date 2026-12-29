@@ -218,6 +218,25 @@ func TestFailuresAreReportedAndTheServerStaysUp(t *testing.T) {
 		s.mustCall("list_schemas", nil)
 	})
 
+	t.Run("statements that crash the parser", func(t *testing.T) {
+		s := start(t, nil, "--database-url", testenv.GatewayURL())
+		crashes := fmt.Sprintf(`SELECT count(*) FROM %s.customers WHERE name COLLATE "C" IS NOT NULL`, schema)
+		text, isError := s.call("execute_sql", map[string]any{"sql": crashes})
+		if !isError || !strings.Contains(text, `(name COLLATE "C") IS NULL`) {
+			t.Fatalf("execute_sql (isError %t):\n%s", isError, text)
+		}
+		reads := fmt.Sprintf(`SELECT count(*) FROM %s.customers WHERE (name COLLATE "C") IS NOT NULL`, schema)
+		mustContain(t, "execute_sql in the form the error gives", s.mustCall("execute_sql", map[string]any{"sql": reads}), "500")
+		advised := s.mustCall("analyze_query_indexes", map[string]any{"queries": []string{
+			crashes,
+			fmt.Sprintf("SELECT id FROM %s.customers WHERE name IS NOT JSON IS NULL", schema),
+			fmt.Sprintf("SELECT * FROM %s.orders WHERE customer_id = 5", schema),
+		}})
+		if strings.Count(advised, "write it as in (name COLLATE") != 2 || !strings.Contains(advised, "CREATE INDEX") {
+			t.Fatalf("analyze_query_indexes did not skip two queries with the advice and analyze the third:\n%s", advised)
+		}
+	})
+
 	t.Run("restricted mode refuses writes", func(t *testing.T) {
 		s := start(t, nil, "--database-url", testenv.GatewayURL())
 		before := tableState(t, schema)

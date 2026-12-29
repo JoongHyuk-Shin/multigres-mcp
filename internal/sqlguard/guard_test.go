@@ -288,6 +288,50 @@ func TestGenericPlanRoundTripKeepsMeaning(t *testing.T) {
 	}
 }
 
+func TestStatementsThatCrashTheParserAreRefusedWithTheFormItReads(t *testing.T) {
+	cases := []struct {
+		name, crashes, reads string
+		onlyRewritten        bool
+	}{
+		{name: "COLLATE before IS NOT NULL", crashes: `SELECT name COLLATE "C" IS NOT NULL FROM t`, reads: `SELECT (name COLLATE "C") IS NOT NULL FROM t`},
+		{name: "COLLATE before IS TRUE", crashes: `SELECT 1 FROM t WHERE name COLLATE "C" IS TRUE`, reads: `SELECT 1 FROM t WHERE (name COLLATE "C") IS TRUE`},
+		{name: "COLLATE as a named argument", crashes: `SELECT lower(x => name COLLATE "C") FROM t`, reads: `SELECT lower(x => (name COLLATE "C")) FROM t`},
+		{name: "IS JSON as a join condition", crashes: "SELECT 1 FROM t JOIN u ON t.doc IS JSON", reads: "SELECT 1 FROM t JOIN u ON (t.doc IS JSON)"},
+		{name: "IS JSON before IS NULL", crashes: "SELECT doc IS JSON IS NULL FROM t", reads: "SELECT (doc IS JSON) IS NULL FROM t"},
+		{name: "IS NOT JSON before IS NULL", crashes: "SELECT doc IS NOT JSON IS NULL FROM t", reads: "SELECT (doc IS NOT JSON) IS NULL FROM t", onlyRewritten: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, readErr := CheckRead(c.crashes)
+			assertParserCrash(t, "CheckRead", readErr)
+			if _, writeErr := CheckWrite(c.crashes); !c.onlyRewritten {
+				assertParserCrash(t, "CheckWrite", writeErr)
+			} else if writeErr != nil {
+				t.Errorf("CheckWrite rejected %q: %v", c.crashes, writeErr)
+			}
+			if _, err := CheckRead(c.reads); err != nil {
+				t.Errorf("CheckRead rejected %q: %v", c.reads, err)
+			}
+			if _, err := CheckWrite(c.reads); err != nil {
+				t.Errorf("CheckWrite rejected %q: %v", c.reads, err)
+			}
+		})
+	}
+}
+
+func assertParserCrash(t *testing.T, check string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s accepted the statement", check)
+		return
+	}
+	for _, part := range []string{"PostgreSQL itself may accept", `(name COLLATE "C") IS NULL`, "IS JSON", "ExpressionType"} {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("%s does not say %q: %v", check, part, err)
+		}
+	}
+}
+
 func TestVerifyOneReadStatementRejectsSmuggledStatements(t *testing.T) {
 	if _, err := verifyOneReadStatement("SELECT 1; SELECT 2"); err == nil {
 		t.Error("accepted two statements")

@@ -150,14 +150,27 @@ func parseOne(sql string) (ast.Stmt, error) {
 	if strings.TrimSpace(sql) == "" {
 		return nil, errors.New("the SQL is empty")
 	}
-	statements, err := parser.ParseSQL(sql)
+	statements, err := parse(sql)
 	if err != nil {
-		return nil, fmt.Errorf("the SQL does not parse: %w", err)
+		return nil, err
 	}
 	if len(statements) != 1 {
 		return nil, fmt.Errorf("exactly one statement is allowed, got %d", len(statements))
 	}
 	return statements[0], nil
+}
+
+func parse(sql string) (statements []ast.Stmt, err error) {
+	defer func() {
+		if crash := recover(); crash != nil {
+			statements, err = nil, fmt.Errorf(`the Multigres parser crashed on the statement, which PostgreSQL itself may accept. It is known to crash on a COLLATE or IS JSON expression without parentheses in some places, as before IS NULL; write it as in (name COLLATE "C") IS NULL (%v)`, crash)
+		}
+	}()
+	statements, err = parser.ParseSQL(sql)
+	if err != nil {
+		return nil, fmt.Errorf("the SQL does not parse: %w", err)
+	}
+	return statements, nil
 }
 
 func checkReadTop(tree ast.Stmt) error {
