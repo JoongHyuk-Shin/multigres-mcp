@@ -325,9 +325,35 @@ func assertParserCrash(t *testing.T, check string, err error) {
 		t.Errorf("%s accepted the statement", check)
 		return
 	}
-	for _, part := range []string{"PostgreSQL itself may accept", `(name COLLATE "C") IS NULL`, "IS JSON", "ExpressionType"} {
+	for _, part := range []string{"PostgreSQL itself may accept", "If it has a COLLATE or IS JSON expression without parentheses", `(name COLLATE "C") IS NULL`, "ExpressionType"} {
 		if !strings.Contains(err.Error(), part) {
 			t.Errorf("%s does not say %q: %v", check, part, err)
+		}
+	}
+}
+
+func TestStatementsNestedTooDeepAreRefusedAndLongOnesAreNot(t *testing.T) {
+	const levelsAroundTheChain = 5
+	atLimit := "SELECT 1" + strings.Repeat("+1", maxTreeLevels-levelsAroundTheChain)
+	if _, err := CheckWrite(atLimit); err != nil {
+		t.Errorf("CheckWrite rejected a tree of %d levels: %v", maxTreeLevels, err)
+	}
+	long := "INSERT INTO t VALUES (1)" + strings.Repeat(",(1)", 2*maxTreeLevels)
+	if _, err := CheckWrite(long); err != nil {
+		t.Errorf("CheckWrite rejected a long list of rows: %v", err)
+	}
+	deep := map[string]string{
+		"operators":  atLimit + "+1",
+		"OR":         "SELECT 1 FROM t WHERE a = 0" + strings.Repeat(" OR a = 1", maxTreeLevels/2),
+		"subqueries": strings.Repeat("(SELECT ", maxTreeLevels) + "1" + strings.Repeat(")", maxTreeLevels),
+	}
+	for name, sql := range deep {
+		_, readErr := CheckRead(sql)
+		_, writeErr := CheckWrite(sql)
+		for check, err := range map[string]error{"CheckRead": readErr, "CheckWrite": writeErr} {
+			if err == nil || !strings.Contains(err.Error(), "nested more than 100000 levels deep") || !strings.Contains(err.Error(), "write a long chain of OR as IN or = ANY") {
+				t.Errorf("%s of too many %s: %v", check, name, err)
+			}
 		}
 	}
 }

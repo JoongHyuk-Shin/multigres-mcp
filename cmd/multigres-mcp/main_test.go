@@ -55,21 +55,27 @@ func reportedVersion(t *testing.T, binary string) string {
 	return connect(t, binary).InitializeResult().ServerInfo.Version
 }
 
-func TestServerAnswersAfterAStatementThatCrashesTheParser(t *testing.T) {
+func TestServerAnswersAfterAStatementThatWouldEndIt(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "multigres-mcp")
 	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	for _, tool := range []string{"execute_sql", "explain_query", "execute_write_sql"} {
-		t.Run(tool, func(t *testing.T) {
+	crashesParser := `SELECT relname COLLATE "C" IS NOT NULL FROM pg_class`
+	cases := []struct{ name, tool, sql, advice string }{
+		{"parser crash in execute_sql", "execute_sql", crashesParser, `(name COLLATE "C") IS NULL`},
+		{"parser crash in explain_query", "explain_query", crashesParser, `(name COLLATE "C") IS NULL`},
+		{"parser crash in execute_write_sql", "execute_write_sql", crashesParser, `(name COLLATE "C") IS NULL`},
+		{"stack overflow", "execute_sql", "SELECT 1" + strings.Repeat("+1", 6_000_000), "nested more than 100000 levels"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
 			session := connect(t, binary, "--access-mode", "unrestricted")
-			arguments := map[string]any{"sql": `SELECT relname COLLATE "C" IS NOT NULL FROM pg_class`}
-			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: arguments})
+			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: c.tool, Arguments: map[string]any{"sql": c.sql}})
 			if err != nil {
 				t.Fatalf("the server gave no answer: %v", err)
 			}
 			text := result.Content[0].(*mcp.TextContent).Text
-			if !result.IsError || !strings.Contains(text, "the statement was not sent") || !strings.Contains(text, `(name COLLATE "C") IS NULL`) {
+			if !result.IsError || !strings.Contains(text, "the statement was not sent") || !strings.Contains(text, c.advice) {
 				t.Errorf("answer (isError %t):\n%s", result.IsError, text)
 			}
 			if _, err := session.ListTools(context.Background(), nil); err != nil {

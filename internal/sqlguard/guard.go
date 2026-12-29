@@ -15,6 +15,8 @@ const (
 	genericPlanJSONPrefix = "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "
 )
 
+const maxTreeLevels = 100_000
+
 var allowedExplainOptions = map[string]bool{
 	"analyze": true, "verbose": true, "costs": true, "settings": true, "generic_plan": true,
 	"buffers": true, "serialize": true, "wal": true, "timing": true, "summary": true,
@@ -157,13 +159,29 @@ func parseOne(sql string) (ast.Stmt, error) {
 	if len(statements) != 1 {
 		return nil, fmt.Errorf("exactly one statement is allowed, got %d", len(statements))
 	}
+	if isDeeperThan(statements[0], maxTreeLevels) {
+		return nil, fmt.Errorf("the statement is nested more than %d levels deep, too deep to check. Each operator in a chain adds one or two levels; write a long chain of OR as IN or = ANY", maxTreeLevels)
+	}
 	return statements[0], nil
+}
+
+func isDeeperThan(tree ast.Stmt, levels int) bool {
+	depth, deeper := 0, false
+	ast.Rewrite(tree, func(*ast.Cursor) bool {
+		depth++
+		deeper = deeper || depth > levels
+		return !deeper
+	}, func(*ast.Cursor) bool {
+		depth--
+		return true
+	})
+	return deeper
 }
 
 func parse(sql string) (statements []ast.Stmt, err error) {
 	defer func() {
 		if crash := recover(); crash != nil {
-			statements, err = nil, fmt.Errorf(`the Multigres parser crashed on the statement, which PostgreSQL itself may accept. It is known to crash on a COLLATE or IS JSON expression without parentheses in some places, as before IS NULL; write it as in (name COLLATE "C") IS NULL (%v)`, crash)
+			statements, err = nil, fmt.Errorf(`the Multigres parser crashed on the statement, which PostgreSQL itself may accept. If it has a COLLATE or IS JSON expression without parentheses, as before IS NULL, put that expression in parentheses, as in (name COLLATE "C") IS NULL (%v)`, crash)
 		}
 	}()
 	statements, err = parser.ParseSQL(sql)

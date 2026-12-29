@@ -232,7 +232,7 @@ func TestFailuresAreReportedAndTheServerStaysUp(t *testing.T) {
 			fmt.Sprintf("SELECT id FROM %s.customers WHERE name IS NOT JSON IS NULL", schema),
 			fmt.Sprintf("SELECT * FROM %s.orders WHERE customer_id = 5", schema),
 		}})
-		if strings.Count(advised, "write it as in (name COLLATE") != 2 || !strings.Contains(advised, "CREATE INDEX") {
+		if strings.Count(advised, "put that expression in parentheses, as in (name COLLATE") != 2 || !strings.Contains(advised, "CREATE INDEX") {
 			t.Fatalf("analyze_query_indexes did not skip two queries with the advice and analyze the third:\n%s", advised)
 		}
 	})
