@@ -9,7 +9,7 @@ import (
 	"github.com/multigres/multigres/go/common/parser/ast"
 )
 
-const maxSearchedBytes = 5_000_000
+const maxSearchedBytes = 20_000_000
 
 type sendable struct {
 	text            string
@@ -21,6 +21,9 @@ func sendableForm(sql string) (*sendable, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !mayBeRewritten(tree) {
+		return &sendable{text: sql, tree: tree, rewritten: tree}, nil
+	}
 	operators, rest := grouping(tree)
 	form, err := keptByRewriting(sql, tree, operators)
 	if err == nil {
@@ -29,7 +32,15 @@ func sendableForm(sql string) (*sendable, error) {
 	if form := parenthesizedForm(sql, operators, rest); form != nil {
 		return form, nil
 	}
-	return nil, fmt.Errorf("the Multigres gateway sends some statements rewritten from their parse tree, and this one would not keep its meaning: %w. The server found no place where parentheses prevent it. If the statement has a NOT, COLLATE or IS JSON expression or an operator right after another one, put that expression in parentheses", err)
+	return nil, fmt.Errorf("the Multigres gateway sends some statements rewritten from their parse tree, and this one would not keep its meaning: %w. The server looked for a place where parentheses prevent it and found none within its limit. If the statement has a NOT, COLLATE or IS JSON expression or an operator right after another one, put that expression in parentheses", err)
+}
+
+func mayBeRewritten(tree ast.Stmt) bool {
+	switch tree.(type) {
+	case *ast.SelectStmt, *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt, *ast.MergeStmt, *ast.CreateTableAsStmt, *ast.ExplainStmt:
+		return true
+	}
+	return false
 }
 
 func keptByRewriting(text string, tree ast.Stmt, operators string) (*sendable, error) {
@@ -97,16 +108,10 @@ func grouping(tree ast.Stmt) (operators, rest string) {
 
 func isOperator(cursor *ast.Cursor) bool {
 	switch node := cursor.Node().(type) {
-	case *ast.BoolExpr, *ast.JsonIsPredicate:
+	case *ast.A_Expr, *ast.BoolExpr, *ast.JsonIsPredicate:
 		return true
 	case *ast.CollateClause:
 		return node.Arg != nil
-	case *ast.A_Expr:
-		switch cursor.Parent().(type) {
-		case *ast.AlterMigrationStmt, *ast.DropMigrationStmt:
-			return false
-		}
-		return true
 	case *ast.A_Const:
 		switch cursor.Parent().(type) {
 		case *ast.A_Expr, *ast.ParenExpr:

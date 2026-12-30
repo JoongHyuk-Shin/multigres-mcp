@@ -147,6 +147,12 @@ func TestStatementsTheGatewayWouldRegroupKeepTheirMeaning(t *testing.T) {
 	change := h.mustCall("execute_write_sql", sqlInput{SQL: "UPDATE " + schema + ".orders SET status = current_setting('statement_timeout') WHERE customer_id NOT IN (SELECT 1) IS NULL"})
 	mustContain(t, change, "command: UPDATE 0\n")
 
+	h.mustCall("execute_write_sql", sqlInput{SQL: "CREATE VIEW " + schema + ".regrouped AS SELECT id, customer_id NOT IN (SELECT 1) IS NULL AS v, current_setting('statement_timeout') AS s FROM " + schema + ".orders"})
+	mustContain(t, h.mustCall("execute_sql", sqlInput{SQL: "SELECT v FROM " + schema + ".regrouped WHERE id = 5"}), `["f"]`)
+	h.mustCall("execute_write_sql", sqlInput{SQL: "CREATE TABLE " + schema + ".collated (name text)"})
+	h.mustCall("execute_write_sql", sqlInput{SQL: "ALTER TABLE " + schema + `.collated ALTER COLUMN name TYPE text COLLATE "C" USING name`})
+	mustContain(t, h.mustCall("execute_sql", sqlInput{SQL: "SELECT attcollation::regcollation::text AS v FROM pg_attribute WHERE attrelid = '" + schema + ".collated'::regclass AND attname = 'name'"}), `["\"C\""]`)
+
 	plan := h.mustCall("explain_query", explainInput{SQL: "SELECT id FROM " + schema + ".orders WHERE customer_id NOT IN (SELECT 1) IS NULL AND amount = $1"})
 	if !strings.Contains(plan, "IS NULL)") || strings.Contains(plan, "IS NOT NULL") {
 		t.Errorf("the generic plan is of another statement:\n%s", plan)

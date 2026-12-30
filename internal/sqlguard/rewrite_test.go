@@ -110,16 +110,18 @@ func TestStatementsWithoutAPlaceForParenthesesAreRefused(t *testing.T) {
 	}
 }
 
-func TestParenthesesStayOutOfPlacesThatCannotHoldThem(t *testing.T) {
+func TestParenthesesAreAddedOnlyWhereTheGatewayWouldRegroup(t *testing.T) {
 	cases := map[string]string{
-		`CREATE TABLE t (a text COLLATE "C")`:                                              "",
-		`CREATE TABLE t (a text COLLATE "C", b int CHECK (b > @ -1))`:                      `CREATE TABLE t (a text COLLATE "C", b int CHECK (b > @ (-1)))`,
-		`CREATE DOMAIN d AS text COLLATE "C"`:                                              "",
-		`CREATE DOMAIN d AS text COLLATE "C" CHECK (length(VALUE) > @ -1)`:                 `CREATE DOMAIN d AS text COLLATE "C" CHECK (length(VALUE) > @ (-1))`,
-		"DROP MIGRATION m WHEN (lag_bytes = 0)":                                            "",
-		"DROP MIGRATION m WHEN (lag_bytes = @ -1)":                                         "DROP MIGRATION m WHEN (lag_bytes = @ (-1))",
-		"ALTER MIGRATION m PHASE EXPORT WHEN (lag_bytes < 8388608)":                        "",
-		"ALTER MIGRATION m PHASE EXPORT WHEN (lag_bytes < @ -1)":                           "ALTER MIGRATION m PHASE EXPORT WHEN (lag_bytes < @ (-1))",
+		`CREATE TABLE t (a text COLLATE "C", b int CHECK (b > @ -1))`:                      "",
+		`ALTER TABLE t ALTER COLUMN name TYPE text COLLATE "C" USING name`:                 "",
+		`CREATE ROLE "a ""quoted"" name"`:                                                  "",
+		"DROP MIGRATION m WHEN (lag_bytes = @ -1)":                                         "",
+		"CREATE VIEW v AS SELECT a NOT IN (SELECT 1) IS NULL AS n FROM t":                  "",
+		`SELECT a, - -b FROM f() AS t(a text COLLATE "C", b int)`:                          `SELECT a, - (-b) FROM f() AS t(a text COLLATE "C", b int)`,
+		"CREATE TABLE c AS SELECT - -a AS n FROM t":                                        "CREATE TABLE c AS SELECT - (-a) AS n FROM t",
+		"INSERT INTO t (a) SELECT - -a FROM t":                                             "INSERT INTO t (a) SELECT - (-a) FROM t",
+		"DELETE FROM t WHERE a = @ -1":                                                     "DELETE FROM t WHERE a = @ (-1)",
+		"MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET a = - -u.a":        "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET a = - (-u.a)",
 		"UPDATE t SET a = 1 WHERE b NOT IN (SELECT 1) AND c IS NOT DOCUMENT":               "",
 		"SELECT name json, - -a FROM t":                                                    "SELECT name json, - (-a) FROM t",
 		"CREATE OPERATOR ** (LEFTARG = int, RIGHTARG = int, FUNCTION = f, COMMUTATOR = *)": "",
@@ -137,6 +139,19 @@ func TestParenthesesStayOutOfPlacesThatCannotHoldThem(t *testing.T) {
 		if checked.Text() != sent {
 			t.Errorf("CheckWrite sends %q as %q, want %q", sql, checked.Text(), sent)
 		}
+	}
+}
+
+func TestALongListOfExpressionsToFixIsSent(t *testing.T) {
+	const columns = 200
+	given := strings.Repeat("a NOT IN (SELECT 1) IS NULL, ", columns)
+	sent := strings.Repeat("(a NOT IN (SELECT 1)) IS NULL, ", columns)
+	checked, err := CheckRead("SELECT " + given + "a FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked.Text() != "SELECT "+sent+"a FROM t" {
+		t.Errorf("CheckRead sends %.200q", checked.Text())
 	}
 }
 
