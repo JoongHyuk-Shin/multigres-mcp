@@ -118,6 +118,46 @@ func TestGatewayRewriteMustNotReachShadowingFunctions(t *testing.T) {
 	}
 }
 
+func TestStatementsTheGatewayWouldRegroupKeepTheirMeaning(t *testing.T) {
+	schema := ordersSchema(t, "regroup")
+	node := primary(t)
+	h := newHarness(t, clusterConfig(config.Unrestricted))
+	row := " FROM " + schema + ".orders WHERE id = 5"
+	expressions := []string{
+		"customer_id NOT IN (SELECT 1) IS NULL",
+		"status IS NOT JSON = false",
+		"status IS NOT NFC NORMALIZED IS NULL",
+		"@ -5",
+		"- -customer_id",
+		`COALESCE(status COLLATE "C", 'none')`,
+	}
+	for _, expression := range expressions {
+		var want string
+		if err := node.QueryRow(context.Background(), "SELECT format('%s', "+expression+")"+row).Scan(&want); err != nil {
+			t.Fatalf("the node does not answer %q: %v", expression, err)
+		}
+		for _, more := range []string{"", ", current_setting('statement_timeout') AS s"} {
+			text := h.mustCall("execute_sql", sqlInput{SQL: "SELECT " + expression + " AS v" + more + row})
+			if !strings.Contains(text, `["`+want+`"`) {
+				t.Errorf("execute_sql answers %q%s with\n%.120s\nwhile the node answers %q", expression, more, text, want)
+			}
+		}
+	}
+
+	change := h.mustCall("execute_write_sql", sqlInput{SQL: "UPDATE " + schema + ".orders SET status = current_setting('statement_timeout') WHERE customer_id NOT IN (SELECT 1) IS NULL"})
+	mustContain(t, change, "command: UPDATE 0\n")
+
+	plan := h.mustCall("explain_query", explainInput{SQL: "SELECT id FROM " + schema + ".orders WHERE customer_id NOT IN (SELECT 1) IS NULL AND amount = $1"})
+	if !strings.Contains(plan, "IS NULL)") || strings.Contains(plan, "IS NOT NULL") {
+		t.Errorf("the generic plan is of another statement:\n%s", plan)
+	}
+	plan = h.mustCall("explain_query", explainInput{SQL: "SELECT - -customer_id FROM " + schema + ".orders WHERE amount = $1"})
+	mustContain(t, plan, "Seq Scan on orders", "amount = $1")
+
+	advice := h.mustCall("analyze_query_indexes", queryIndexesInput{Queries: []string{"SELECT id FROM " + schema + ".orders WHERE customer_id = $1 ORDER BY - -amount"}})
+	mustContain(t, advice, `(\"customer_id\")`)
+}
+
 func TestAFailedNameLookupSaysTheStatementWasNotSent(t *testing.T) {
 	setup := gateway(t)
 	role, password := unique("mcp_noproc_"), unique("Pw-")

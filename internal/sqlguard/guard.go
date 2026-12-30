@@ -49,27 +49,23 @@ func (c *CheckedWrite) passedGuard() {}
 func (c *Checked) passedGuard() {}
 
 func CheckRead(sql string) (*Checked, error) {
-	tree, err := parseOne(sql)
+	form, err := sendableForm(sql)
 	if err != nil {
 		return nil, err
 	}
-	walk, err := checkBothForms(tree)
+	walk, err := checkBothForms(form.tree, form.rewritten)
 	if err != nil {
 		return nil, err
 	}
-	return &Checked{text: sql, tree: tree, unqualified: sortedKeys(walk.unqualified), fields: sortedKeys(walk.fields), placeholders: walk.maxParam}, nil
+	return &Checked{text: form.text, tree: form.tree, unqualified: sortedKeys(walk.unqualified), fields: sortedKeys(walk.fields), placeholders: walk.maxParam}, nil
 }
 
-func checkBothForms(tree ast.Stmt) (*readWalk, error) {
+func checkBothForms(tree, rewritten ast.Stmt) (*readWalk, error) {
 	walk := &readWalk{unqualified: map[string]bool{}, fields: map[string]bool{}}
 	if err := walk.check(tree); err != nil {
 		return nil, err
 	}
-	rewritten, err := parseOne(tree.SqlString())
-	if err == nil {
-		err = walk.check(rewritten)
-	}
-	if err != nil {
+	if err := walk.check(rewritten); err != nil {
 		return nil, fmt.Errorf("the Multigres gateway sends some statements rewritten from their parse tree, and the rewritten form of this one fails the check: %w", err)
 	}
 	return walk, nil
@@ -105,19 +101,19 @@ func (c *Checked) GenericPlanText(json bool) (string, *Checked, error) {
 }
 
 func CheckWrite(sql string) (*CheckedWrite, error) {
-	tree, err := parseOne(sql)
+	form, err := sendableForm(sql)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkWriteTop(tree); err != nil {
+	if err := checkWriteTop(form.tree); err != nil {
 		return nil, err
 	}
 	walk := writeWalk{}
-	ast.Rewrite(tree, walk.visit, nil)
+	ast.Rewrite(form.tree, walk.visit, nil)
 	if walk.err != nil {
 		return nil, walk.err
 	}
-	return &CheckedWrite{text: sql}, nil
+	return &CheckedWrite{text: form.text}, nil
 }
 
 func (c *Checked) IsFixedByPrefix(name string) bool {
@@ -133,7 +129,11 @@ func (c *Checked) IsFixedByPrefix(name string) bool {
 		}
 		return true
 	}, nil)
-	walk, err := checkBothForms(tree)
+	rewritten, err := parseOne(tree.SqlString())
+	if err != nil {
+		return false
+	}
+	walk, err := checkBothForms(tree, rewritten)
 	return err == nil && !walk.unqualified[name]
 }
 

@@ -1,0 +1,199 @@
+package sqlguard
+
+import (
+	"encoding/json"
+	"go/build"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStatementsTheGatewayWouldRegroupAreSentWithParentheses(t *testing.T) {
+	cases := []struct{ name, sql, sent string }{
+		{"NOT IN before IS NULL", "SELECT a NOT IN (SELECT 1) IS NULL FROM t", "SELECT (NOT a IN (SELECT 1)) IS NULL FROM t"},
+		{"IS NOT JSON before IS NULL", "SELECT doc IS NOT JSON IS NULL FROM t", "SELECT (NOT (doc IS JSON)) IS NULL FROM t"},
+		{"IS NOT NORMALIZED before =", "SELECT name IS NOT NFC NORMALIZED = b FROM t", "SELECT (NOT name is NFC normalized) = b FROM t"},
+		{"two minus signs", "SELECT id FROM t ORDER BY - -a", "SELECT id FROM t ORDER BY (-(-a))"},
+		{"an operator before a negative number", "SELECT @ -5", "SELECT (@(-5))"},
+		{"a negative number that already has parentheses", "SELECT @ (-5), - -a FROM t", "SELECT (@(-5)), (-(-a)) FROM t"},
+		{"COLLATE in COALESCE", `SELECT COALESCE(name COLLATE "C", 'x') FROM t`, `SELECT COALESCE((name COLLATE "C"), 'x') FROM t`},
+		{"IS JSON in GREATEST", "SELECT GREATEST(doc IS JSON, true) FROM t", "SELECT GREATEST((doc IS JSON), TRUE) FROM t"},
+		{"COLLATE between operators", `SELECT @ -5 COLLATE "C"`, `SELECT (@(-5 COLLATE "C"))`},
+		{"in a chain", "SELECT a NOT IN (SELECT 1) IS NULL OR a = 1 OR b + 1 + 2 = 3 AND c = 4 FROM t", "SELECT (NOT a IN (SELECT 1)) IS NULL OR a = 1 OR b + 1 + 2 = 3 AND c = 4 FROM t"},
+		{"under EXPLAIN", "EXPLAIN (ANALYZE) SELECT - -a FROM t", "EXPLAIN ANALYZE SELECT (-(-a)) FROM t"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			read, err := CheckRead(c.sql)
+			if err != nil {
+				t.Fatalf("CheckRead rejected %q: %v", c.sql, err)
+			}
+			write, err := CheckWrite(c.sql)
+			if err != nil {
+				t.Fatalf("CheckWrite rejected %q: %v", c.sql, err)
+			}
+			for check, statement := range map[string]Statement{"CheckRead": read, "CheckWrite": write} {
+				if statement.Text() != c.sent {
+					t.Errorf("%s sends %q as %q, want %q", check, c.sql, statement.Text(), c.sent)
+				}
+			}
+			if again := rewrittenByTheGateway(t, read.Text()); again != c.sent {
+				t.Errorf("the gateway would rewrite %q to %q", c.sent, again)
+			}
+			if !read.IsSelect() {
+				return
+			}
+			plan, sent, err := read.GenericPlanText(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan != "EXPLAIN (GENERIC_PLAN) "+c.sent || sent.Text() != c.sent {
+				t.Errorf("the generic plan of %q is asked with %q, checked as %q", c.sql, plan, sent.Text())
+			}
+		})
+	}
+}
+
+func rewrittenByTheGateway(t *testing.T, sql string) string {
+	t.Helper()
+	tree, err := parseOne(sql)
+	if err != nil {
+		t.Fatalf("%q: %v", sql, err)
+	}
+	return tree.SqlString()
+}
+
+func TestStatementsSentWithParenthesesStillPassEveryCheck(t *testing.T) {
+	checked, err := CheckRead("SELECT trim(name), lower(name), (row).label, - -a FROM t WHERE id = $2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, fields := strings.Join(checked.UnqualifiedFunctions(), ","), strings.Join(checked.FieldNames(), ",")
+	if names != "btrim,lower" || fields != "label" || checked.Placeholders() != 2 {
+		t.Errorf("names %q, fields %q, placeholders %d", names, fields, checked.Placeholders())
+	}
+	if _, err := CheckRead("SELECT - -pg_backend_pid(), pg_sleep(1)"); err == nil || !strings.Contains(err.Error(), "pg_sleep is not allowed") {
+		t.Errorf("CheckRead of a refused function: %v", err)
+	}
+	if _, err := CheckWrite("UPDATE t SET a = - -b, c = setseed(0.5)"); err == nil || !strings.Contains(err.Error(), "setseed is not allowed") {
+		t.Errorf("CheckWrite of a refused function: %v", err)
+	}
+}
+
+func TestStatementsParenthesesCannotKeepAreRefused(t *testing.T) {
+	const reason = "would not keep its meaning, even with parentheses added"
+	readsBackDifferently := "EXPLAIN (COSTS E'x\\n') SELECT 1"
+	doesNotReadBack := "WITH RECURSIVE q AS (SELECT 1 AS a UNION ALL SELECT 2) CYCLE a SET c TO interval '1' year DEFAULT 1 USING p SELECT 1"
+	for _, sql := range []string{readsBackDifferently, doesNotReadBack} {
+		_, readErr := CheckRead(sql)
+		_, writeErr := CheckWrite(sql)
+		for check, err := range map[string]error{"CheckRead": readErr, "CheckWrite": writeErr} {
+			if err == nil || !strings.Contains(err.Error(), reason) {
+				t.Errorf("%s of %q: %v", check, sql, err)
+			}
+		}
+	}
+}
+
+func TestParenthesesStayOutOfPlacesThatCannotHoldThem(t *testing.T) {
+	cases := map[string]string{
+		`CREATE TABLE t (a text COLLATE "C")`:                                   "",
+		`CREATE TABLE t (a text COLLATE "C", b int CHECK (b > @ -1))`:           `CREATE TABLE t (a TEXT COLLATE "C", b INT CHECK (b > (@(-1))))`,
+		`CREATE DOMAIN d AS text COLLATE "C"`:                                   "",
+		`CREATE DOMAIN d AS text COLLATE "C" CHECK (length(VALUE) > @ -1)`:      `CREATE DOMAIN d AS TEXT CHECK (length(value) > (@(-1))) COLLATE "C"`,
+		"DROP MIGRATION m WHEN (lag_bytes = 0)":                                 "",
+		"DROP MIGRATION m WHEN (lag_bytes = @ -1)":                              "DROP MIGRATION m WHEN (lag_bytes = (@(-1)))",
+		"ALTER MIGRATION m PHASE EXPORT WHEN (lag_bytes < 8388608)":             "",
+		"ALTER MIGRATION m PHASE EXPORT WHEN (lag_bytes < @ -1)":                "ALTER MIGRATION m PHASE EXPORT WHEN (lag_bytes < (@(-1)))",
+		"UPDATE t SET a = 1 WHERE b NOT IN (SELECT 1) AND c IS NOT DOCUMENT":    "",
+		"SELECT -5, - 5, a - -5, (-5), (a + b) * c, NOT (NOT a), - (-a) FROM t": "",
+	}
+	for sql, sent := range cases {
+		if sent == "" {
+			sent = sql
+		}
+		checked, err := CheckWrite(sql)
+		if err != nil {
+			t.Errorf("CheckWrite rejected %q: %v", sql, err)
+			continue
+		}
+		if checked.Text() != sent {
+			t.Errorf("CheckWrite sends %q as %q, want %q", sql, checked.Text(), sent)
+		}
+	}
+}
+
+func TestTheParserCorpusIsSentAsGiven(t *testing.T) {
+	read, written := 0, 0
+	for _, sql := range parserCorpus(t) {
+		checked, err := CheckRead(sql)
+		if err == nil {
+			read++
+			assertSentAsGiven(t, "CheckRead", sql, checked)
+		} else if strings.Contains(err.Error(), "would not keep its meaning") {
+			t.Errorf("CheckRead of %q: %v", sql, err)
+		}
+		change, err := CheckWrite(sql)
+		if err == nil {
+			written++
+			assertSentAsGiven(t, "CheckWrite", sql, change)
+		} else if strings.Contains(err.Error(), "would not keep its meaning") {
+			t.Errorf("CheckWrite of %q: %v", sql, err)
+		}
+	}
+	if read < 20000 || written < 50000 {
+		t.Errorf("only %d read and %d write statements of the corpus passed; it is not being read", read, written)
+	}
+}
+
+func assertSentAsGiven(t *testing.T, check, sql string, statement Statement) {
+	t.Helper()
+	if statement.Text() != sql {
+		t.Errorf("%s sends %q as %q", check, sql, statement.Text())
+	}
+}
+
+func parserCorpus(t *testing.T) []string {
+	t.Helper()
+	parserPackage, err := build.Import("github.com/multigres/multigres/go/common/parser", ".", build.FindOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := map[string]bool{}
+	err = filepath.WalkDir(filepath.Join(parserPackage.Dir, "testdata"), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || filepath.Ext(path) != ".json" {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var content any
+		if err := json.Unmarshal(raw, &content); err != nil {
+			return err
+		}
+		collectStrings(content, statements)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sortedKeys(statements)
+}
+
+func collectStrings(value any, into map[string]bool) {
+	switch value := value.(type) {
+	case string:
+		into[value] = true
+	case []any:
+		for _, item := range value {
+			collectStrings(item, into)
+		}
+	case map[string]any:
+		for _, item := range value {
+			collectStrings(item, into)
+		}
+	}
+}

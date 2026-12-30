@@ -289,26 +289,19 @@ func TestGenericPlanRoundTripKeepsMeaning(t *testing.T) {
 }
 
 func TestStatementsThatCrashTheParserAreRefusedWithTheFormItReads(t *testing.T) {
-	cases := []struct {
-		name, crashes, reads string
-		onlyRewritten        bool
-	}{
+	cases := []struct{ name, crashes, reads string }{
 		{name: "COLLATE before IS NOT NULL", crashes: `SELECT name COLLATE "C" IS NOT NULL FROM t`, reads: `SELECT (name COLLATE "C") IS NOT NULL FROM t`},
 		{name: "COLLATE before IS TRUE", crashes: `SELECT 1 FROM t WHERE name COLLATE "C" IS TRUE`, reads: `SELECT 1 FROM t WHERE (name COLLATE "C") IS TRUE`},
 		{name: "COLLATE as a named argument", crashes: `SELECT lower(x => name COLLATE "C") FROM t`, reads: `SELECT lower(x => (name COLLATE "C")) FROM t`},
 		{name: "IS JSON as a join condition", crashes: "SELECT 1 FROM t JOIN u ON t.doc IS JSON", reads: "SELECT 1 FROM t JOIN u ON (t.doc IS JSON)"},
 		{name: "IS JSON before IS NULL", crashes: "SELECT doc IS JSON IS NULL FROM t", reads: "SELECT (doc IS JSON) IS NULL FROM t"},
-		{name: "IS NOT JSON before IS NULL", crashes: "SELECT doc IS NOT JSON IS NULL FROM t", reads: "SELECT (doc IS NOT JSON) IS NULL FROM t", onlyRewritten: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			_, readErr := CheckRead(c.crashes)
 			assertParserCrash(t, "CheckRead", readErr)
-			if _, writeErr := CheckWrite(c.crashes); !c.onlyRewritten {
-				assertParserCrash(t, "CheckWrite", writeErr)
-			} else if writeErr != nil {
-				t.Errorf("CheckWrite rejected %q: %v", c.crashes, writeErr)
-			}
+			_, writeErr := CheckWrite(c.crashes)
+			assertParserCrash(t, "CheckWrite", writeErr)
 			if _, err := CheckRead(c.reads); err != nil {
 				t.Errorf("CheckRead rejected %q: %v", c.reads, err)
 			}

@@ -229,7 +229,7 @@ func TestFailuresAreReportedAndTheServerStaysUp(t *testing.T) {
 		mustContain(t, "execute_sql in the form the error gives", s.mustCall("execute_sql", map[string]any{"sql": reads}), "500")
 		advised := s.mustCall("analyze_query_indexes", map[string]any{"queries": []string{
 			crashes,
-			fmt.Sprintf("SELECT id FROM %s.customers WHERE name IS NOT JSON IS NULL", schema),
+			fmt.Sprintf("SELECT id FROM %s.customers WHERE name IS JSON IS NULL", schema),
 			fmt.Sprintf("SELECT * FROM %s.orders WHERE customer_id = 5", schema),
 		}})
 		if strings.Count(advised, "put that expression in parentheses, as in (name COLLATE") != 2 || !strings.Contains(advised, "CREATE INDEX") {

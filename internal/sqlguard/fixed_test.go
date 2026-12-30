@@ -54,8 +54,11 @@ func TestFixedQueriesPassTheReadCheck(t *testing.T) {
 	}
 	failed := map[string]bool{}
 	for _, query := range queries {
-		_, err := sqlguard.CheckRead(query.text)
+		checked, err := sqlguard.CheckRead(query.text)
 		if err == nil {
+			if checked.Text() != query.text {
+				t.Errorf("the gateway would regroup %s (%s); write it as %q", query.name, query.file, checked.Text())
+			}
 			continue
 		}
 		failed[query.name] = true

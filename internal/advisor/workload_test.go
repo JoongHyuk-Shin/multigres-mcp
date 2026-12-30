@@ -8,7 +8,7 @@ import (
 func TestAQueryThatCrashesTheParserIsSkippedAndTheRestIsKept(t *testing.T) {
 	crashes := []string{
 		`SELECT id FROM orders WHERE note COLLATE "C" IS NULL`,
-		"SELECT id FROM orders WHERE doc IS NOT JSON IS NULL",
+		"SELECT id FROM orders WHERE doc IS JSON IS NULL",
 	}
 	reads := "SELECT id FROM orders WHERE customer_id = $1"
 	analysis := &Analysis{}
